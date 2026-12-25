@@ -259,22 +259,28 @@ class AgydTUI:
                 self.max_step = new_max
 
     def _main(self, stdscr: curses.window) -> None:
-        init_colors()
-        stdscr.keypad(True)
-        stdscr.timeout(90)
-        self._async_fetch_list(self.initial_conv_id)
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(25)
+        curses.raw()  # Disable IXON/VDSUSP/VDISCARD so Ctrl-Q/Ctrl-Y/Ctrl-O reach the TUI
+        try:
+            init_colors()
+            stdscr.keypad(True)
+            stdscr.timeout(90)
+            self._async_fetch_list(self.initial_conv_id)
 
-        while self._running:
-            self._drain_events()
-            render_tui(stdscr, self)
-            try:
-                key = stdscr.get_wch()
-            except curses.error:
-                continue
-            self._handle_key(stdscr, key)
+            while self._running:
+                self._drain_events()
+                render_tui(stdscr, self)
+                try:
+                    key = stdscr.get_wch()
+                except curses.error:
+                    continue
+                self._handle_key(stdscr, key)
+        finally:
+            curses.noraw()
 
     def _handle_key(self, stdscr: curses.window, key: Any) -> None:
-        if key == "\x11":  # Ctrl-Q
+        if key in ("\x11", "\x03"):  # Ctrl-Q / Ctrl-C
             self._running = False
             return
         if key == "\t":  # Tab
