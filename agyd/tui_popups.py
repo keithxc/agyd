@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import curses
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,135 @@ from .theme import (
 WHEEL_UP = getattr(curses, "BUTTON4_PRESSED", 0x10000)
 WHEEL_DOWN = getattr(curses, "BUTTON5_PRESSED", 0x200000)
 LEFT_CLICK = curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_DOUBLE_CLICKED
+
+_SGR_MOUSE_RE = re.compile(r"^<(\d+);(\d+);(\d+)([Mm])$")
+
+
+def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[str, Any]:
+    """Read a normalized event from curses supporting SGR 1006 mouse (>95 cols!), legacy KEY_MOUSE,
+    bracketed paste, Shift/Alt/Ctrl+Enter, Alt+Up/Down, and plain Esc.
+
+    Returns one of:
+      - ("NONE", None) on timeout
+      - ("MOUSE", (x, y, kind)) where kind in ("left", "wheel_up", "wheel_down")
+      - ("PASTE", text)
+      - ("ALT_ENTER" | "SHIFT_ENTER" | "CTRL_ENTER" | "ALT_UP" | "ALT_DOWN" | "ESC", None)
+      - ("KEY", key)
+    """
+    try:
+        key = win.get_wch()
+    except curses.error:
+        return ("NONE", None)
+
+    if key == curses.KEY_MOUSE:
+        try:
+            _, cx, cy, _, bstate = curses.getmouse()
+        except curses.error:
+            return ("NONE", None)
+        if bstate & WHEEL_UP:
+            return ("MOUSE", (cx, cy, "wheel_up"))
+        if bstate & WHEEL_DOWN:
+            return ("MOUSE", (cx, cy, "wheel_down"))
+        if bstate & LEFT_CLICK:
+            return ("MOUSE", (cx, cy, "left"))
+        return ("NONE", None)
+
+    if key != "\x1b":
+        return ("KEY", key)
+
+    win.nodelay(True)
+    try:
+        try:
+            ch1 = win.get_wch()
+        except curses.error:
+            return ("ESC", None)
+        if ch1 in ("\r", "\n"):
+            return ("ALT_ENTER", None)
+        if ch1 == "O":
+            # SS3 function keys (e.g. \x1bOP=F1, \x1bOQ=F2, \x1bOR=F3) when raw/nodelay catches them
+            try:
+                ch2 = win.get_wch()
+            except curses.error:
+                return ("ESC", None)
+            ss3 = {"P": curses.KEY_F1, "Q": curses.KEY_F2, "R": curses.KEY_F3, "S": curses.KEY_F4}
+            if isinstance(ch2, str) and ch2 in ss3:
+                return ("KEY", ss3[ch2])
+            return ("NONE", None)
+        if ch1 != "[":
+            return ("NONE", None)
+
+        seq: list[str] = []
+        for _ in range(32):
+            try:
+                c = win.get_wch()
+            except curses.error:
+                break
+            if not isinstance(c, str):
+                break
+            seq.append(c)
+            if ("A" <= c <= "Z") or ("a" <= c <= "z") or c == "~":
+                break
+        code = "".join(seq)
+
+        # SGR 1006 extended mouse: \x1b[<btn;col;rowM (press) or m (release) — works at ANY column!
+        m = _SGR_MOUSE_RE.match(code)
+        if m:
+            btn = int(m.group(1))
+            cx = max(0, int(m.group(2)) - 1)
+            cy = max(0, int(m.group(3)) - 1)
+            is_press = m.group(4) == "M"
+            if not is_press:
+                return ("NONE", None)
+            if btn & 32:  # ignore drag/motion spam
+                return ("NONE", None)
+            if btn == 64:
+                return ("MOUSE", (cx, cy, "wheel_up"))
+            if btn == 65:
+                return ("MOUSE", (cx, cy, "wheel_down"))
+            if (btn & 3) == 0 and (btn & 64) == 0:
+                return ("MOUSE", (cx, cy, "left"))
+            return ("NONE", None)
+
+        if code == "200~":
+            pasted: list[str] = []
+            win.timeout(80)
+            while True:
+                try:
+                    pc = win.get_wch()
+                except curses.error:
+                    break
+                if pc == "\x1b":
+                    tail: list[str] = []
+                    win.nodelay(True)
+                    for _ in range(6):
+                        try:
+                            tc = win.get_wch()
+                        except curses.error:
+                            break
+                        if isinstance(tc, str):
+                            tail.append(tc)
+                            if tc == "~":
+                                break
+                    win.timeout(80)
+                    if "".join(tail) == "[201~":
+                        break
+                    pasted.append("\x1b" + "".join(tail))
+                elif isinstance(pc, str):
+                    pasted.append(pc)
+            return ("PASTE", "".join(pasted))
+
+        if code in ("13;2u", "27;2;13~"):
+            return ("SHIFT_ENTER", None)
+        if code in ("13;5u", "27;5;13~"):
+            return ("CTRL_ENTER", None)
+        if code == "1;3A":
+            return ("ALT_UP", None)
+        if code == "1;3B":
+            return ("ALT_DOWN", None)
+        return ("NONE", None)
+    finally:
+        win.nodelay(False)
+        win.timeout(default_timeout)
 
 
 def _safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
@@ -143,19 +273,21 @@ def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: 
         except curses.error:
             pass
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
+        ev, val = read_term_event(win)
+        if ev == "NONE":
             continue
-        if key == curses.KEY_RESIZE:
-            curses.update_lines_cols()
+        if ev == "ESC":
+            return None
+        if ev == "PASTE":
+            clean_p = str(val or "").replace("\r", " ").replace("\n", " ")
+            for ch in clean_p:
+                if ch.isprintable():
+                    buf.insert(cursor, ch)
+                    cursor += 1
             continue
-        if key == curses.KEY_MOUSE:
-            try:
-                _, cx, cy, _, bstate = curses.getmouse()
-            except curses.error:
-                continue
-            if bstate & LEFT_CLICK:
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "left":
                 rel_y, rel_x = cy - my, cx - mx
                 if _is_close_click(rel_y, rel_x, mh, mw):
                     return None
@@ -167,6 +299,10 @@ def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: 
                     if clr_x <= rel_x < clr_x + display_width(clr_lbl):
                         buf.clear()
                         cursor = 0
+            continue
+        key = val if ev == "KEY" else None
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
             continue
         if key in ("\x1b", 27, "\x03"):
             return None
@@ -231,31 +367,29 @@ def run_picker_modal(
             attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if item_i == idx else curses.color_pair(P_NORMAL)
             _safe_addstr(win, 2 + row_i, 2, line + " " * max(0, mw - 5 - display_width(line)), attr)
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
+        ev, val = read_term_event(win)
+        if ev == "NONE":
             continue
-        if key == curses.KEY_RESIZE:
-            curses.update_lines_cols()
-            continue
-        if key == curses.KEY_MOUSE:
-            try:
-                _, cx, cy, _, bstate = curses.getmouse()
-            except curses.error:
-                continue
-            if bstate & WHEEL_UP:
+        if ev == "ESC":
+            return None
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "wheel_up":
                 idx = max(0, idx - 3)
-            elif bstate & WHEEL_DOWN:
+            elif mkind == "wheel_down":
                 idx = min(len(options) - 1, idx + 3)
-            elif bstate & LEFT_CLICK:
-                rel_y = cy - my
-                rel_x = cx - mx
+            elif mkind == "left":
+                rel_y, rel_x = cy - my, cx - mx
                 if _is_close_click(rel_y, rel_x, mh, mw):
                     return None
                 if 2 <= rel_y < 2 + vis_h and 1 <= rel_x < mw - 1:
                     clicked = scroll + (rel_y - 2)
                     if 0 <= clicked < len(options):
                         return options[clicked][0]
+            continue
+        key = val if ev == "KEY" else None
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
             continue
         if key in ("\x1b", 27, "q", "\x03"):
             return None
@@ -342,32 +476,29 @@ def run_dropdown_popover(
             attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if item_i == idx else curses.color_pair(P_NORMAL)
             _safe_addstr(win, 1 + row_i, 2, padded, attr)
         win.refresh()
-
-        try:
-            key = win.get_wch()
-        except curses.error:
+        ev, val = read_term_event(win)
+        if ev == "NONE":
             continue
-        if key == curses.KEY_RESIZE:
-            curses.update_lines_cols()
-            continue
-        if key == curses.KEY_MOUSE:
-            try:
-                _, cx, cy, _, bstate = curses.getmouse()
-            except curses.error:
-                continue
-            if bstate & WHEEL_UP:
+        if ev == "ESC":
+            return None
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "wheel_up":
                 idx = _move(idx, -1)
-            elif bstate & WHEEL_DOWN:
+            elif mkind == "wheel_down":
                 idx = _move(idx, 1)
-            elif bstate & LEFT_CLICK:
-                rel_y = cy - my
-                rel_x = cx - mx
+            elif mkind == "left":
+                rel_y, rel_x = cy - my, cx - mx
                 if _is_close_click(rel_y, rel_x, mh, mw):
                     return None
                 if 1 <= rel_y < 1 + vis_h and 1 <= rel_x < mw - 1:
                     clicked = scroll + (rel_y - 1)
                     if 0 <= clicked < len(options) and not str(options[clicked][0]).startswith("__sep__"):
                         return options[clicked][0]
+            continue
+        key = val if ev == "KEY" else None
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
             continue
         if key in ("\x1b", 27, "q", "\x03"):
             return None
@@ -454,21 +585,15 @@ def run_approval_modal(
                 bx += bw + 2
 
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
+        ev, val = read_term_event(win, default_timeout=250)
+        if ev == "NONE":
             continue
-        if key == curses.KEY_RESIZE:
-            curses.update_lines_cols()
-            continue
-        if key == curses.KEY_MOUSE:
-            try:
-                _, cx, cy, _, bstate = curses.getmouse()
-            except curses.error:
-                continue
-            if bstate & LEFT_CLICK:
-                rel_y = cy - my
-                rel_x = cx - mx
+        if ev == "ESC":
+            return None
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "left":
+                rel_y, rel_x = cy - my, cx - mx
                 if _is_close_click(rel_y, rel_x, mh, mw):
                     return None
                 if rel_y == btn_y:
@@ -484,6 +609,10 @@ def run_approval_modal(
                                 reason = run_prompt_modal(stdscr, "拒绝执行原因", f"说明为何拒绝 {tool_name}：")
                                 if reason is not None:
                                     return ("deny", reason, False)
+            continue
+        key = val if ev == "KEY" else None
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
             continue
         if key in ("\x1b", 27, "\x03"):
             return None
@@ -559,28 +688,21 @@ def run_folder_project_modal(stdscr: curses.window, start_dir: Path | None = Non
                 attr = curses.color_pair(P_NORMAL)
             _safe_addstr(win, 2 + row_i, 2, lbl + " " * max(0, mw - 5 - display_width(lbl)), attr)
         win.refresh()
-
-        try:
-            key = win.get_wch()
-        except curses.error:
+        ev, val = read_term_event(win)
+        if ev == "NONE":
             continue
-        if key == curses.KEY_RESIZE:
-            curses.update_lines_cols()
-            continue
+        if ev == "ESC":
+            return None
 
         chosen_idx: int | None = None
-        if key == curses.KEY_MOUSE:
-            try:
-                _, cx, cy, _, bstate = curses.getmouse()
-            except curses.error:
-                continue
-            if bstate & WHEEL_UP:
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "wheel_up":
                 idx = max(0, idx - 3)
-            elif bstate & WHEEL_DOWN:
+            elif mkind == "wheel_down":
                 idx = min(len(entries) - 1, idx + 3)
-            elif bstate & LEFT_CLICK:
-                rel_y = cy - my
-                rel_x = cx - mx
+            elif mkind == "left":
+                rel_y, rel_x = cy - my, cx - mx
                 if _is_close_click(rel_y, rel_x, mh, mw):
                     return None
                 if 2 <= rel_y < 2 + vis_h and 1 <= rel_x < mw - 1:
@@ -589,33 +711,38 @@ def run_folder_project_modal(stdscr: curses.window, start_dir: Path | None = Non
                         chosen_idx = clicked
             if chosen_idx is None:
                 continue
-        elif key in ("\x1b", 27, "q", "\x03"):
-            return None
-        elif key in (curses.KEY_UP, "k"):
-            idx = (idx - 1) % len(entries)
-            continue
-        elif key in (curses.KEY_DOWN, "j"):
-            idx = (idx + 1) % len(entries)
-            continue
-        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b", 127, "h", curses.KEY_LEFT):
-            if cur_dir.parent != cur_dir:
-                cur_dir = cur_dir.parent
-                idx = 0
-                scroll = 0
-            continue
-        elif key in ("n", "N"):
-            chosen_idx = 1  # manual path / new folder
-        elif key == " ":
-            kind, _, target = entries[idx]
-            if kind in ("dir", "select_cur") and target is not None:
-                pname = run_prompt_modal(stdscr, "确认 Project 名称", f"文件夹：{target}", target.name)
-                if pname is not None:
-                    return (str(target), pname or target.name, False)
-            continue
-        elif key in ("\n", "\r", curses.KEY_ENTER, "l", curses.KEY_RIGHT):
-            chosen_idx = idx
         else:
-            continue
+            key = val if ev == "KEY" else None
+            if key == curses.KEY_RESIZE:
+                curses.update_lines_cols()
+                continue
+            if key in ("\x1b", 27, "q", "\x03"):
+                return None
+            elif key in (curses.KEY_UP, "k"):
+                idx = (idx - 1) % len(entries)
+                continue
+            elif key in (curses.KEY_DOWN, "j"):
+                idx = (idx + 1) % len(entries)
+                continue
+            elif key in (curses.KEY_BACKSPACE, "\x7f", "\b", 127, "h", curses.KEY_LEFT):
+                if cur_dir.parent != cur_dir:
+                    cur_dir = cur_dir.parent
+                    idx = 0
+                    scroll = 0
+                continue
+            elif key in ("n", "N"):
+                chosen_idx = 1  # manual path / new folder
+            elif key == " ":
+                kind, _, target = entries[idx]
+                if kind in ("dir", "select_cur") and target is not None:
+                    pname = run_prompt_modal(stdscr, "确认 Project 名称", f"文件夹：{target}", target.name)
+                    if pname is not None:
+                        return (str(target), pname or target.name, False)
+                continue
+            elif key in ("\n", "\r", curses.KEY_ENTER, "l", curses.KEY_RIGHT):
+                chosen_idx = idx
+            else:
+                continue
 
         if chosen_idx is None:
             continue
@@ -719,22 +846,16 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
                 q_btns.append((qbx, qbx + qbw - 1, qbid))
                 qbx += qbw + 2
         win.refresh()
-
-        try:
-            key = win.get_wch()
-        except curses.error:
+        ev, val = read_term_event(win)
+        if ev == "NONE":
             continue
-        if key == curses.KEY_RESIZE:
-            curses.update_lines_cols()
-            continue
-        if key == curses.KEY_MOUSE:
-            try:
-                _, cx, cy, _, bstate = curses.getmouse()
-            except curses.error:
-                continue
-            if bstate & LEFT_CLICK:
-                rel_y = cy - my
-                rel_x = cx - mx
+        if ev == "ESC":
+            return None
+        key: Any = None
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "left":
+                rel_y, rel_x = cy - my, cx - mx
                 if _is_close_click(rel_y, rel_x, mh, mw):
                     return None
                 if rel_y == q_btn_y:
@@ -760,6 +881,11 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
                     continue
             else:
                 continue
+        else:
+            key = val if ev == "KEY" else None
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
         if key in ("\x1b", 27, "\x03"):
             return None
         if key in (curses.KEY_UP, "k"):
@@ -846,31 +972,29 @@ def run_artifact_modal(
                 btn_zones.append((bx, bx + bw - 1, bid))
                 bx += bw + 2
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
+        ev, val = read_term_event(win)
+        if ev == "NONE":
             continue
-        if key == curses.KEY_RESIZE:
-            curses.update_lines_cols()
-            continue
-        if key == curses.KEY_MOUSE:
-            try:
-                _, cx, cy, _, bstate = curses.getmouse()
-            except curses.error:
-                continue
-            if bstate & WHEEL_UP:
+        if ev == "ESC":
+            return None
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "wheel_up":
                 scroll = max(0, scroll - 3)
-            elif bstate & WHEEL_DOWN:
+            elif mkind == "wheel_down":
                 scroll = min(max_scroll, scroll + 3)
-            elif bstate & LEFT_CLICK:
-                rel_y = cy - my
-                rel_x = cx - mx
+            elif mkind == "left":
+                rel_y, rel_x = cy - my, cx - mx
                 if _is_close_click(rel_y, rel_x, mh, mw):
                     return None
                 if request_feedback and rel_y == btn_y:
                     for x1, x2, bid in btn_zones:
                         if x1 <= rel_x <= x2:
                             return bid
+            continue
+        key = val if ev == "KEY" else None
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
             continue
         if key in ("\x1b", 27, "q", "\x03"):
             return None
@@ -925,25 +1049,24 @@ def run_diff_modal(stdscr: curses.window, diff_data: dict[str, Any]) -> None:
                 attr = curses.color_pair(P_MUTED)
             _safe_addstr(win, 2 + i, 2, txt, attr)
         win.refresh()
-        try:
-            key = win.get_wch()
-        except curses.error:
+        ev, val = read_term_event(win)
+        if ev == "NONE":
             continue
-        if key == curses.KEY_RESIZE:
-            curses.update_lines_cols()
-            continue
-        if key == curses.KEY_MOUSE:
-            try:
-                _, cx, cy, _, bstate = curses.getmouse()
-            except curses.error:
-                continue
-            if bstate & WHEEL_UP:
+        if ev == "ESC":
+            return
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "wheel_up":
                 scroll = max(0, scroll - 3)
-            elif bstate & WHEEL_DOWN:
+            elif mkind == "wheel_down":
                 scroll = min(max_scroll, scroll + 3)
-            elif bstate & LEFT_CLICK:
+            elif mkind == "left":
                 if _is_close_click(cy - my, cx - mx, mh, mw):
                     return
+            continue
+        key = val if ev == "KEY" else None
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
             continue
         if key in ("\x1b", 27, "q", "\x03"):
             return

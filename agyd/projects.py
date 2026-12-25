@@ -13,9 +13,9 @@ DEFAULT_PROJECTS_DIR = Path.home() / ".gemini" / "config" / "projects"
 DEFAULT_DESKTOP_CONFIG = Path.home() / ".gemini" / "config" / "config.json"
 
 DESKTOP_PERMISSION_PRESETS: dict[str, tuple[str, str]] = {
-    "AGENT_PERMISSION_PRESET_TURBO": ("⚡ Turbo", "免确认：自动执行命令与读写文件"),
-    "AGENT_PERMISSION_PRESET_AUTO": ("✦ Auto", "沙盒自动：沙盒内自动，外部智能判断"),
-    "AGENT_PERMISSION_PRESET_REQUEST_REVIEW": ("🔒 Review", "严格审阅：沙盒外操作均需确认"),
+    "AGENT_PERMISSION_PRESET_TURBO": ("Turbo", "免确认：自动执行命令与读写文件"),
+    "AGENT_PERMISSION_PRESET_AUTO": ("Auto", "沙盒自动：沙盒内自动，外部智能判断"),
+    "AGENT_PERMISSION_PRESET_REQUEST_REVIEW": ("Review", "严格审阅：沙盒外操作均需确认"),
 }
 
 

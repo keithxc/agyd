@@ -68,11 +68,11 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         ]
     else:
         if app.approval_intercept:
-            perm_lbl, perm_pair = "🛡需审批▾", P_AMBER
+            perm_lbl, perm_pair = "需审批▾", P_AMBER
         else:
-            perm_lbl, perm_pair = f"{app.desktop_preset_short or '⚡Turbo'}▾", P_GREEN
+            perm_lbl, perm_pair = f"{app.desktop_preset_short or 'Turbo'}▾", P_GREEN
         thought_lbl = "视图:开▾" if app.show_thoughts else "视图▾"
-        # Ordered by priority: highest priority pills stay visible even on narrow terminals!
+        # Pure ASCII/CJK labels with exact cell width — zero emoji width drift across Windows Terminal/WSL/macOS!
         all_pills = [
             (perm_lbl, "perm_menu", perm_pair),
             ("复制▾", "copy_menu", P_GREEN),
@@ -83,7 +83,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             ("模型▾", "model", P_ACCENT),
             (thought_lbl, "view_menu", P_PURPLE if app.show_thoughts else P_MUTED),
             ("主题▾", "theme", P_PURPLE),
-            ("⌘▾", "quick_menu", P_CYAN),
+            ("菜单▾", "quick_menu", P_CYAN),
         ]
     visible_pills: list[tuple[str, str, int]] = []
     pills_w = 1

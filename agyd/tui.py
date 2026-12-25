@@ -45,12 +45,13 @@ from .tui_actions import (
     execute_command_or_send,
     resolve_pending_approval,
 )
-from .tui_popups import LEFT_CLICK, WHEEL_DOWN, WHEEL_UP, run_picker_modal
+from .tui_popups import read_term_event, run_picker_modal
 from .tui_render import render_tui
 
 _BRACKETED_PASTE_ON = "\x1b[?2004h"
 _BRACKETED_PASTE_OFF = "\x1b[?2004l"
-_MOUSE_OFF_SEQ = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
+_MOUSE_ON_SEQ = "\x1b[?1000h\x1b[?1006h"
+_MOUSE_OFF_SEQ = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
 
 
 class AgydTUI:
@@ -167,7 +168,7 @@ class AgydTUI:
         self.toast_until = time.monotonic() + seconds
 
     def _toggle_select_mode(self, enable: bool | None = None) -> None:
-        """Toggle native terminal mouse drag-selection by releasing/restoring curses mouse tracking."""
+        """Toggle native terminal mouse drag-selection by releasing/restoring SGR 1006 + curses mouse."""
         target = (not self.select_mode) if enable is None else bool(enable)
         self.select_mode = target
         try:
@@ -181,6 +182,8 @@ class AgydTUI:
                 curses.mousemask(curses.ALL_MOUSE_EVENTS)
                 if hasattr(curses, "mouseinterval"):
                     curses.mouseinterval(0)
+                sys.stdout.write(_MOUSE_ON_SEQ)
+                sys.stdout.flush()
                 self._set_toast("已恢复鼠标点击交互模式（按住 Shift+拖选 也可随时选中）", 3.0)
         except Exception:
             pass
@@ -521,12 +524,13 @@ class AgydTUI:
         if hasattr(curses, "mouseinterval"):
             curses.mouseinterval(0)
         try:
-            sys.stdout.write(_BRACKETED_PASTE_ON)
-            sys.stdout.flush()
             pal = apply_theme(self.theme_name)
             self.theme_name = pal.name
             stdscr.keypad(True)
             stdscr.timeout(90)
+            stdscr.refresh()
+            sys.stdout.write(_BRACKETED_PASTE_ON + _MOUSE_ON_SEQ)
+            sys.stdout.flush()
             self._async_fetch_list(self.initial_conv_id)
 
             while self._running:
@@ -534,11 +538,10 @@ class AgydTUI:
                 if time.monotonic() - self._last_list_refresh > 8.0:
                     self._async_fetch_list()
                 render_tui(stdscr, self)
-                try:
-                    key = stdscr.get_wch()
-                except curses.error:
+                ev, val = read_term_event(stdscr, default_timeout=90)
+                if ev == "NONE":
                     continue
-                self._handle_key(stdscr, key)
+                self._handle_event(stdscr, ev, val)
         finally:
             try:
                 sys.stdout.write(_BRACKETED_PASTE_OFF + _MOUSE_OFF_SEQ)
@@ -548,82 +551,12 @@ class AgydTUI:
             curses.nl()
             curses.noraw()
 
-    def _read_escape_seq(self, stdscr: curses.window) -> str:
-        """Read escape follow-up sequences (Alt+Enter, CSI-u Shift+Enter, Bracketed Paste)."""
-        stdscr.nodelay(True)
-        try:
-            try:
-                ch1 = stdscr.get_wch()
-            except curses.error:
-                return "ESC"
-            if ch1 in ("\r", "\n"):
-                return "ALT_ENTER"
-            if ch1 != "[":
-                return "ESC_OTHER"
-            seq: list[str] = []
-            for _ in range(28):
-                try:
-                    c = stdscr.get_wch()
-                except curses.error:
-                    break
-                if not isinstance(c, str):
-                    break
-                seq.append(c)
-                if "A" <= c <= "Z" or "a" <= c <= "z" or c == "~":
-                    break
-            code = "".join(seq)
-            if code == "200~":
-                # Bracketed paste: capture everything until \x1b[201~
-                pasted: list[str] = []
-                stdscr.timeout(80)
-                while True:
-                    try:
-                        pc = stdscr.get_wch()
-                    except curses.error:
-                        break
-                    if pc == "\x1b":
-                        tail = []
-                        stdscr.nodelay(True)
-                        for _ in range(6):
-                            try:
-                                tc = stdscr.get_wch()
-                            except curses.error:
-                                break
-                            if isinstance(tc, str):
-                                tail.append(tc)
-                                if tc == "~":
-                                    break
-                        stdscr.timeout(80)
-                        if "".join(tail) == "[201~":
-                            break
-                        pasted.append("\x1b" + "".join(tail))
-                    elif isinstance(pc, str):
-                        pasted.append(pc)
-                return "PASTE:" + "".join(pasted)
-            if code in ("13;2u", "27;2;13~"):
-                return "SHIFT_ENTER"
-            if code in ("13;5u", "27;5;13~"):
-                return "CTRL_ENTER"
-            if code == "1;3A":
-                return "ALT_UP"
-            if code == "1;3B":
-                return "ALT_DOWN"
-            return "ESC_OTHER"
-        finally:
-            stdscr.nodelay(False)
-            stdscr.timeout(90)
-
-    def _handle_mouse(self, stdscr: curses.window) -> None:
-        try:
-            _, mx, my, _, bstate = curses.getmouse()
-        except curses.error:
-            return
-
+    def _handle_mouse_coords(self, stdscr: curses.window, mx: int, my: int, mkind: str) -> None:
         # Mouse wheel scrolling routed to hovered pane (sidebar vs chat)
         sidebar_w = self.layout_info.get("sidebar_w", 0)
         body_top = self.layout_info.get("body_top", 1)
         body_bot = self.layout_info.get("body_bot", 20)
-        if bstate & WHEEL_UP:
+        if mkind == "wheel_up":
             if sidebar_w and mx < sidebar_w and body_top <= my < body_bot:
                 self.sidebar_scroll = max(0, self.sidebar_scroll - 3)
                 self.sidebar_idx = max(0, self.sidebar_idx - 3)
@@ -631,7 +564,7 @@ class AgydTUI:
                 self.pin_bottom = False
                 self.chat_scroll = max(0, self.chat_scroll - 3)
             return
-        if bstate & WHEEL_DOWN:
+        if mkind == "wheel_down":
             if sidebar_w and mx < sidebar_w and body_top <= my < body_bot:
                 max_s = max(0, len(self.sidebar_rows) - 1)
                 self.sidebar_scroll = min(max_s, self.sidebar_scroll + 3)
@@ -642,7 +575,7 @@ class AgydTUI:
                     self.pin_bottom = True
             return
 
-        if not (bstate & LEFT_CLICK):
+        if mkind != "left":
             return
 
         # Check registered hit zones (last registered wins for overlapping zones)
@@ -794,47 +727,49 @@ class AgydTUI:
             return
         execute_command_or_send(self, stdscr, text, force_immediate=force_immediate)
 
-    def _handle_key(self, stdscr: curses.window, key: Any) -> None:
+    def _handle_event(self, stdscr: curses.window, ev: str, val: Any) -> None:
+        if ev == "MOUSE":
+            mx, my, mkind = val
+            self._handle_mouse_coords(stdscr, mx, my, mkind)
+            return
+        if ev in ("ALT_ENTER", "SHIFT_ENTER"):
+            self.focus = "input"
+            self.input_buf.insert_newline()
+            return
+        if ev == "CTRL_ENTER":
+            self._submit_input(stdscr, force_immediate=True)
+            return
+        if ev == "ALT_UP":
+            self.pin_bottom = False
+            self.chat_scroll = max(0, self.chat_scroll - 5)
+            return
+        if ev == "ALT_DOWN":
+            self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 5)
+            if self.chat_scroll >= self.chat_max_scroll:
+                self.pin_bottom = True
+            return
+        if ev == "PASTE":
+            self.focus = "input"
+            self.input_buf.insert_text(str(val or ""))
+            return
+        if ev == "ESC":
+            if self.select_mode:
+                self._toggle_select_mode(False)
+            elif self.focus == "sidebar":
+                if self.sidebar_filter:
+                    self.sidebar_filter = ""
+                    self._rebuild_sidebar()
+                else:
+                    self.focus = "input"
+            return
+        if ev != "KEY":
+            return
+        key = val
         if key == curses.KEY_RESIZE:
             curses.update_lines_cols()
             return
-        if key == curses.KEY_MOUSE:
-            self._handle_mouse(stdscr)
-            return
         if key in ("\x11", "\x03"):  # Ctrl-Q / Ctrl-C
             self._running = False
-            return
-        if key == "\x1b":
-            ev = self._read_escape_seq(stdscr)
-            if ev in ("ALT_ENTER", "SHIFT_ENTER"):
-                self.focus = "input"
-                self.input_buf.insert_newline()
-                return
-            if ev == "CTRL_ENTER":
-                self._submit_input(stdscr, force_immediate=True)
-                return
-            if ev == "ALT_UP":
-                self.pin_bottom = False
-                self.chat_scroll = max(0, self.chat_scroll - 5)
-                return
-            if ev == "ALT_DOWN":
-                self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 5)
-                if self.chat_scroll >= self.chat_max_scroll:
-                    self.pin_bottom = True
-                return
-            if ev.startswith("PASTE:"):
-                self.focus = "input"
-                self.input_buf.insert_text(ev[6:])
-                return
-            if ev == "ESC":
-                if self.select_mode:
-                    self._toggle_select_mode(False)
-                elif self.focus == "sidebar":
-                    if self.sidebar_filter:
-                        self.sidebar_filter = ""
-                        self._rebuild_sidebar()
-                    else:
-                        self.focus = "input"
             return
 
         if key == "\t":  # Tab

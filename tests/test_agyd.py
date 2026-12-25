@@ -421,6 +421,37 @@ def test_osc52_clipboard_and_copy_targets() -> None:
     assert any(raw == "print('ok')" for _, raw in targets.values())
 
 
+def test_sgr_1006_wide_terminal_mouse_parsing() -> None:
+    from agyd.tui_popups import read_term_event
+
+    class FakeWin:
+        def __init__(self, seq: list[str]) -> None:
+            self.seq = list(seq)
+
+        def get_wch(self) -> str:
+            if not self.seq:
+                raise __import__("curses").error()
+            return self.seq.pop(0)
+
+        def nodelay(self, flag: bool) -> None:
+            pass
+
+        def timeout(self, ms: int) -> None:
+            pass
+
+    # SGR 1006 left click at column 196 (1-indexed), row 1 (top bar right edge!)
+    ev, val = read_term_event(FakeWin(list("\x1b[<0;196;1M")))  # type: ignore[arg-type]
+    assert ev == "MOUSE" and val == (195, 0, "left")
+
+    # SGR 1006 release is ignored (avoids double-trigger)
+    ev2, _ = read_term_event(FakeWin(list("\x1b[<0;196;1m")))  # type: ignore[arg-type]
+    assert ev2 == "NONE"
+
+    # SGR 1006 wheel up/down at col 240
+    assert read_term_event(FakeWin(list("\x1b[<64;240;18M"))) == ("MOUSE", (239, 17, "wheel_up"))  # type: ignore[arg-type]
+    assert read_term_event(FakeWin(list("\x1b[<65;240;18M"))) == ("MOUSE", (239, 17, "wheel_down"))  # type: ignore[arg-type]
+
+
 def test_live_tools_role_renders_in_chat_lines() -> None:
     msgs = [
         {
