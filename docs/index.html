@@ -19,28 +19,22 @@
   <link rel="icon" type="image/svg+xml" href="assets/agyd-icon.svg" />
   <link rel="preload" href="assets/fonts/instrument-serif-regular-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="assets/fonts/instrument-serif-italic-latin.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="style.css?v=20261225b" />
+  <link rel="stylesheet" href="style.css?v=20261225c" />
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden" data-i18n="a11y.skip">Skip to main content</a>
 
   <header class="topbar" id="topBar">
     <div class="wrap topbar-inner">
-      <div class="brand-cluster">
-        <a class="brand" href="#top" aria-label="agyd top">
-          <span class="app-icon app-icon-xs">
-            <img src="assets/agyd-icon.svg" width="32" height="32" alt="" />
-          </span>
-          <span class="brand-wordmark">
-            <span class="brand-name">agyd</span>
-            <span class="brand-handle">/ v0.2.0</span>
-          </span>
-        </a>
-        <a class="home-crumb" href="/">
-          <span aria-hidden="true">←</span>
-          <span data-i18n="nav.home">KeithMo</span>
-        </a>
-      </div>
+      <a class="brand" href="#top" aria-label="agyd top">
+        <span class="app-icon app-icon-xs">
+          <img src="assets/agyd-icon.svg" width="32" height="32" alt="" />
+        </span>
+        <span class="brand-wordmark">
+          <span class="brand-name">agyd</span>
+          <span class="brand-handle">/ v0.2.0</span>
+        </span>
+      </a>
 
       <nav class="nav-links" aria-label="Primary">
         <a href="#preview" data-i18n="nav.preview">TUI Tour</a>
@@ -204,43 +198,45 @@
                     <span class="term-pills">
                       <span class="t-pill t-green">[Turbo▾]</span>
                       <span class="t-pill t-cyan">[Neon High▾]</span>
-                      <span class="t-pill">[View▾]</span>
-                      <span class="t-pill">[Copy▾]</span>
-                      <span class="t-pill">[Menu▾]</span>
+                      <span class="t-pill" data-i18n="tui.pView">[View▾]</span>
+                      <span class="t-pill" data-i18n="tui.pCopy">[Copy▾]</span>
+                      <span class="t-pill" data-i18n="tui.pMenu">[Menu▾]</span>
                     </span>
                   </div>
                   <div class="term-split">
                     <div class="term-sidebar">
-                      <div class="t-head t-purple">╭─ Projects (Ctrl-P +) ─╮</div>
-                      <div class="t-row t-amber">▾ ★ Pinned (1)</div>
-                      <div class="t-row t-active">  ● agyd OSS &amp; Pages</div>
+                      <div class="t-head t-purple">╭─ <span data-i18n="tui.s1.sideHead">Projects (Ctrl-P +)</span></div>
+                      <div class="t-row t-amber" data-i18n="tui.s1.pinned">▾ ★ Pinned (1)</div>
+                      <div class="t-row t-active t-indent" data-i18n="tui.s1.convActive">● agyd OSS &amp; Pages</div>
                       <div class="t-row t-purple">▾ 📁 agyd (3)</div>
-                      <div class="t-row">  ○ SGR 1006 wide mouse</div>
-                      <div class="t-row">  ○ OSC 52 clipboard</div>
+                      <div class="t-row t-indent" data-i18n="tui.s1.conv2">○ SGR 1006 wide mouse</div>
+                      <div class="t-row t-indent" data-i18n="tui.s1.conv3">○ OSC 52 clipboard</div>
                       <div class="t-row t-purple">▾ 📁 deskport (2)</div>
-                      <div class="t-row t-muted">  ○ Wayland capture check</div>
+                      <div class="t-row t-indent t-muted" data-i18n="tui.s1.conv4">○ Wayland capture check</div>
                       <div class="t-row t-purple">▸ 📁 silexnib (4)</div>
-                      <div class="t-foot t-muted">╰─ j/k · Click switch ─╯</div>
+                      <div class="t-foot t-muted">╰─ <span data-i18n="tui.s1.sideFoot">j/k move · Click switch</span></div>
                     </div>
                     <div class="term-chat">
-                      <div class="t-todo-bar t-cyan">▸ TODO 3/5 · Click or Ctrl-T to expand checklist</div>
-                      <div class="t-msg-head"><span class="t-cyan">▸ You (14:52)</span> <span class="t-action">[Copy]</span></div>
-                      <div class="t-body">Open-source agyd under MIT and link its Pages site to the homepage.</div>
-                      <div class="t-msg-head"><span class="t-green">◆ AGY [Neon High] (14:53)</span> <span class="t-action">[Copy]</span></div>
-                      <div class="t-thought">▸ 💭 Thinking trace (click or Ctrl-R · 4 tool calls)</div>
-                      <div class="t-body">Sanitized config strings, verified 11/11 pytest cases, and published Pages:</div>
-                      <div class="t-code-top">╭─ bash ──────────────────────── <span class="t-action">[Copy Code]</span></div>
-                      <div class="t-code">│ ssh -t desktop-host agyd</div>
-                      <div class="t-code-bot">╰──────────────────────────────────────────</div>
+                      <div class="t-todo-bar t-cyan" data-i18n="tui.s1.todoBar">▸ TODO 3/5 · Click or Ctrl-T to expand checklist</div>
+                      <div class="t-msg-head"><span class="t-cyan" data-i18n="tui.s1.you">▸ You (14:52)</span> <span class="t-action" data-i18n="tui.btnCopy">[Copy]</span></div>
+                      <div class="t-body" data-i18n="tui.s1.userMsg">Open-source agyd under MIT and link its Pages site to the homepage.</div>
+                      <div class="t-msg-head"><span class="t-green">◆ AGY [Neon High] (14:53)</span> <span class="t-action" data-i18n="tui.btnCopy">[Copy]</span></div>
+                      <div class="t-thought" data-i18n="tui.s1.thought">▸ 💭 Thinking trace (click or Ctrl-R · 4 tool calls)</div>
+                      <div class="t-body" data-i18n="tui.s1.agyMsg">Sanitized config strings, verified 11/11 pytest cases, and published Pages:</div>
+                      <div class="t-code-box">
+                        <div class="t-code-head"><span>╭─ bash</span> <span class="t-action" data-i18n="tui.btnCopyCode">[Copy Code]</span></div>
+                        <div class="t-code">│ ssh -t desktop-host agyd</div>
+                        <div class="t-code-bot">╰──────────────────────────</div>
+                      </div>
                       <div class="t-input">
-                        <span class="t-accent">❯</span> <span class="t-muted">Enter send · Ctrl-J newline · / palette</span><span class="t-cursor" aria-hidden="true">█</span>
+                        <span class="t-accent">❯</span> <span class="t-muted" data-i18n="tui.s1.inputHint">Enter send · Ctrl-J newline · / palette</span><span class="t-cursor" aria-hidden="true">█</span>
                       </div>
                     </div>
                   </div>
                   <div class="term-lualine">
                     <span class="ll-mode">INSERT</span>
                     <span class="ll-seg">⎇ main</span>
-                    <span class="ll-mid">agyd · 11/11 tests passed</span>
+                    <span class="ll-mid" data-i18n="tui.s1.llMid">agyd · 11/11 tests passed</span>
                     <span class="ll-theme">tokyonight-night</span>
                   </div>
                 </div>
@@ -255,30 +251,30 @@
                     <span class="term-pills">
                       <span class="t-pill t-pill-open">[Turbo▾]</span>
                       <span class="t-pill t-cyan">[Neon High▾]</span>
-                      <span class="t-pill">[View▾]</span>
-                      <span class="t-pill">[Copy▾]</span>
-                      <span class="t-pill">[Menu▾]</span>
+                      <span class="t-pill" data-i18n="tui.pView">[View▾]</span>
+                      <span class="t-pill" data-i18n="tui.pCopy">[Copy▾]</span>
+                      <span class="t-pill" data-i18n="tui.pMenu">[Menu▾]</span>
                     </span>
                   </div>
                   <div class="term-popover-scene">
-                    <div class="term-bg-dim">
-                      <div class="t-muted">╭─ Viewport (wide-screen columns past col 95 clickable) ──────╮</div>
-                      <div class="t-muted">│ Defaults to Desktop Turbo / Auto / Review pass-through      │</div>
-                      <div class="t-muted">╰─────────────────────────────────────────────────────────────╯</div>
+                    <div class="term-bg-card">
+                      <div class="t-muted" data-i18n="tui.s2.bgTitle">Viewport · Wide-screen clicks past col 95</div>
+                      <div class="t-muted" data-i18n="tui.s2.bgDesc">Defaults to Desktop Turbo / Auto / Review pass-through with zero extra popups.</div>
                     </div>
                     <div class="term-popover-box">
-                      <div class="t-pop-head">╭─ Permission Mode (click) ─────────── [✕]╮</div>
-                      <div class="t-pop-row t-active">│ ● Turbo pass-through (Desktop preset)   │</div>
-                      <div class="t-pop-row">│ ○ Terminal intercept (approve in TUI)   │</div>
-                      <div class="t-pop-sep">├─────────────────────────────────────────┤</div>
-                      <div class="t-pop-row t-muted">│ Desktop policy: Turbo · Ctrl-K toggle   │</div>
-                      <div class="t-pop-foot">╰─────────────────────────────────────────╯</div>
+                      <div class="t-pop-head">
+                        <span data-i18n="tui.s2.popTitle">Permission Mode (click to switch)</span>
+                        <span class="t-muted">[✕]</span>
+                      </div>
+                      <div class="t-pop-row t-active" data-i18n="tui.s2.opt1">● Turbo pass-through (honors Desktop preset)</div>
+                      <div class="t-pop-row" data-i18n="tui.s2.opt2">○ Terminal intercept (approve tools in TUI)</div>
+                      <div class="t-pop-foot t-muted" data-i18n="tui.s2.popFoot">Desktop policy: Turbo · Ctrl-K quick toggle</div>
                     </div>
                   </div>
                   <div class="term-lualine">
                     <span class="ll-mode ll-mode-purple">MENU</span>
                     <span class="ll-seg">col 171 · row 0</span>
-                    <span class="ll-mid">Esc or click outside to dismiss popover</span>
+                    <span class="ll-mid" data-i18n="tui.s2.llMid">Esc or click outside to dismiss popover</span>
                     <span class="ll-theme">SGR 1006</span>
                   </div>
                 </div>
@@ -293,33 +289,32 @@
                     <span class="term-pills">
                       <span class="t-pill t-green">[Turbo▾]</span>
                       <span class="t-pill t-cyan">[Neon High▾]</span>
-                      <span class="t-pill">[Menu▾]</span>
+                      <span class="t-pill" data-i18n="tui.pMenu">[Menu▾]</span>
                     </span>
                   </div>
                   <div class="term-body-stack">
-                    <div class="t-body">Running unit tests and checking Git diff — type your next prompt anytime:</div>
+                    <div class="t-body" data-i18n="tui.s3.intro">Running unit tests and checking Git diff — type your next prompt anytime:</div>
                     <div class="t-queue-card">
                       <div class="t-queue-head">
-                        <span class="t-amber">⏳ Queued (1)</span>
+                        <span class="t-amber" data-i18n="tui.s3.qHead">⏳ Queued (1)</span>
                         <span class="t-queue-btns">
-                          <span class="t-btn-green">[⚡ Send Now Ctrl-G]</span>
-                          <span class="t-btn-red">[✕ Clear]</span>
+                          <span class="t-btn-green" data-i18n="tui.s3.btnSendNow">[⚡ Send Now Ctrl-G]</span>
+                          <span class="t-btn-red" data-i18n="tui.s3.btnClear">[✕ Clear]</span>
                         </span>
                       </div>
-                      <div class="t-body">After pytest passes, verify the 6-language i18n dictionary syntax too.</div>
+                      <div class="t-body" data-i18n="tui.s3.qMsg">After pytest passes, verify all 6 language dictionaries too.</div>
                     </div>
                     <div class="t-composer-multi">
-                      <div class="t-muted">╭─ Multi-line composer (Shift+Enter / Ctrl-J / bracketed paste) ─╮</div>
-                      <div>│ <span class="t-accent">1</span> Two quick release checks:</div>
-                      <div>│ <span class="t-accent">2</span> 1. Verify warm archival paper &amp; pure black dark mode</div>
-                      <div>│ <span class="t-accent">3</span> 2. Confirm HTTP 200 on GitHub Pages<span class="t-cursor" aria-hidden="true">█</span></div>
-                      <div class="t-muted">╰────────────────────────────────────────────────────────────────╯</div>
+                      <div class="t-comp-head t-muted" data-i18n="tui.s3.compHead">Multi-line composer (Shift+Enter / Ctrl-J / bracketed paste)</div>
+                      <div class="t-comp-line"><span class="t-accent">1</span> <span data-i18n="tui.s3.c1">Two quick release checks:</span></div>
+                      <div class="t-comp-line"><span class="t-accent">2</span> <span data-i18n="tui.s3.c2">1. Verify archival paper &amp; pure black dark mode</span></div>
+                      <div class="t-comp-line"><span class="t-accent">3</span> <span data-i18n="tui.s3.c3">2. Confirm HTTP 200 on GitHub Pages</span><span class="t-cursor" aria-hidden="true">█</span></div>
                     </div>
                   </div>
                   <div class="term-lualine">
                     <span class="ll-mode ll-mode-green">RUNNING</span>
-                    <span class="ll-seg">queue: 1</span>
-                    <span class="ll-mid">Enter queues · Ctrl-G injects immediately</span>
+                    <span class="ll-seg" data-i18n="tui.s3.llSeg">queue: 1</span>
+                    <span class="ll-mid" data-i18n="tui.s3.llMid">Enter queues · Ctrl-G injects immediately</span>
                     <span class="ll-theme">bracketed-paste</span>
                   </div>
                 </div>
@@ -330,32 +325,32 @@
                 <div class="tui-screen">
                   <div class="term-topbar">
                     <span class="t-accent">● agyd</span>
-                    <span class="t-muted">Live Steps &amp; Checklist</span>
+                    <span class="t-muted" data-i18n="tui.s4.topSub">Live Steps &amp; Checklist</span>
                     <span class="term-pills">
-                      <span class="t-pill t-cyan">[View▾]</span>
-                      <span class="t-pill">[Menu▾]</span>
+                      <span class="t-pill t-cyan" data-i18n="tui.pView">[View▾]</span>
+                      <span class="t-pill" data-i18n="tui.pMenu">[Menu▾]</span>
                     </span>
                   </div>
                   <div class="term-body-stack">
                     <div class="t-todo-card">
-                      <div class="t-cyan">▾ TODO Checklist (3/5) · Ctrl-T or click to fold</div>
-                      <div class="t-green">  ✓ 1. Audit private hostnames &amp; add MIT License</div>
-                      <div class="t-green">  ✓ 2. Pass 11/11 pytest regression checks</div>
-                      <div class="t-amber">  ◐ 3. Align Pages typography with KeithMo monograph</div>
-                      <div class="t-muted">  ○ 4. Bundle 6-language i18n (EN/TW/JA/KO/DE/ES)</div>
-                      <div class="t-muted">  ○ 5. Verify live GitHub Pages HTTP 200</div>
+                      <div class="t-cyan" data-i18n="tui.s4.todoHead">▾ TODO Checklist (3/5) · Ctrl-T or click to fold</div>
+                      <div class="t-green t-indent" data-i18n="tui.s4.t1">✓ 1. Audit private hostnames &amp; add MIT License</div>
+                      <div class="t-green t-indent" data-i18n="tui.s4.t2">✓ 2. Pass 11/11 pytest regression checks</div>
+                      <div class="t-amber t-indent" data-i18n="tui.s4.t3">◐ 3. Align Pages typography with KeithMo monograph</div>
+                      <div class="t-muted t-indent" data-i18n="tui.s4.t4">○ 4. Localize site &amp; TUI preview in 6 languages</div>
+                      <div class="t-muted t-indent" data-i18n="tui.s4.t5">○ 5. Verify live GitHub Pages HTTP 200</div>
                     </div>
                     <div class="t-thought-card">
-                      <div class="t-purple">▾ 💭 Thinking trace (click or Ctrl-R to fold)</div>
-                      <div class="t-muted">  │ Reusing Instrument Serif (SIL OFL) and archival paper tokens</div>
-                      <div class="t-muted">  │ keeps /agyd/ visually seamless with keithxc.github.io.</div>
-                      <div class="t-cyan">  └ ⚡ read_file: style.css · run_command: pytest -v</div>
+                      <div class="t-purple" data-i18n="tui.s4.thHead">▾ 💭 Thinking trace (click or Ctrl-R to fold)</div>
+                      <div class="t-muted t-thought-line" data-i18n="tui.s4.th1">Reusing Instrument Serif (SIL OFL) and warm archival tokens</div>
+                      <div class="t-muted t-thought-line" data-i18n="tui.s4.th2">keeps /agyd/ visually seamless with keithxc.github.io.</div>
+                      <div class="t-cyan t-indent">└ ⚡ read_file: style.css · run_command: pytest -v</div>
                     </div>
                   </div>
                   <div class="term-lualine">
                     <span class="ll-mode">INSERT</span>
                     <span class="ll-seg">TODO 3/5</span>
-                    <span class="ll-mid">Panel &amp; model preferences remembered automatically</span>
+                    <span class="ll-mid" data-i18n="tui.s4.llMid">Panel &amp; model preferences remembered automatically</span>
                     <span class="ll-theme">config 0600</span>
                   </div>
                 </div>
@@ -365,22 +360,22 @@
               <div class="tui-panel" role="tabpanel" aria-labelledby="tab-copy" hidden="until-found">
                 <div class="tui-screen">
                   <div class="term-topbar">
-                    <span class="t-amber">● SELECT MODE (F3)</span>
-                    <span class="t-muted">Mouse capture released · drag to select natively</span>
+                    <span class="t-amber" data-i18n="tui.s5.mode">● SELECT MODE (F3)</span>
+                    <span class="t-muted" data-i18n="tui.s5.sub">Mouse capture released · drag to select natively</span>
                     <span class="term-pills">
-                      <span class="t-pill t-amber">[Esc resume]</span>
+                      <span class="t-pill t-amber" data-i18n="tui.s5.esc">[Esc resume]</span>
                     </span>
                   </div>
                   <div class="term-body-stack">
-                    <div class="t-msg-head"><span class="t-green">◆ AGY (14:58)</span> <span class="t-action t-action-ok">[✓ Copied via OSC 52]</span></div>
-                    <div class="t-body">Copy clean, unwrapped output straight over SSH:</div>
-                    <div class="t-body">• Click <span class="t-cyan">[Copy]</span> on any message header or <span class="t-cyan">[Copy Code]</span> on any fence to emit OSC 52 straight to your local clipboard (Windows Terminal, iTerm2, Ghostty, WezTerm, tmux).</div>
-                    <div class="t-body">• Press <span class="t-amber">F3</span> to hide chrome and release mouse capture for pure native drag-selection, or hold <span class="t-amber">Shift + drag</span> in normal mode.</div>
+                    <div class="t-msg-head"><span class="t-green">◆ AGY (14:58)</span> <span class="t-action t-action-ok" data-i18n="tui.s5.copied">[✓ Copied via OSC 52]</span></div>
+                    <div class="t-body" data-i18n="tui.s5.lead">Copy clean, unwrapped output straight over SSH:</div>
+                    <div class="t-body" data-i18n="tui.s5.b1">• Click [Copy] on any message header or [Copy Code] on any fence to send OSC 52 straight to your local clipboard (Windows Terminal, iTerm2, Ghostty, WezTerm, tmux).</div>
+                    <div class="t-body" data-i18n="tui.s5.b2">• Press F3 to hide chrome and release mouse capture for pure native drag-selection, or hold Shift + drag in normal mode.</div>
                   </div>
                   <div class="term-lualine">
                     <span class="ll-mode ll-mode-amber">SELECT</span>
                     <span class="ll-seg">OSC 52 + pbcopy</span>
-                    <span class="ll-mid">Press F3 or Esc to restore mouse mode</span>
+                    <span class="ll-mid" data-i18n="tui.s5.llMid">Press F3 or Esc to restore mouse mode</span>
                     <span class="ll-theme">zero-wrap</span>
                   </div>
                 </div>
