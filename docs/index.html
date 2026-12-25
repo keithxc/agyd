@@ -1,10 +1,12 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="light dark" />
-  <script>try{var t=localStorage.getItem("agyd_theme");if(t==="light"||t==="dark")document.querySelector('meta[name="color-scheme"]').content=t;}catch(e){}</script>
+  <script>try{var t=localStorage.getItem("keithmo_theme");if(t==="light"||t==="dark")document.querySelector('meta[name="color-scheme"]').content=t;}catch(e){}</script>
+  <meta name="theme-color" content="#F6F3EC" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
   <title>agyd — Neovim-Styled Terminal TUI &amp; CLI for Antigravity Desktop</title>
   <meta name="description" content="Zero-dependency Python stdlib TUI &amp; CLI controller for Antigravity Desktop over SSH. SGR 1006 wide-terminal mouse, folder projects, multi-line queue, expandable TODO &amp; thoughts, and OSC 52 copy." />
   <meta property="og:title" content="agyd — Neovim-Styled Terminal TUI &amp; CLI for Antigravity Desktop" />
@@ -15,20 +17,28 @@
   <meta name="twitter:creator" content="@HatarXx" />
   <link rel="canonical" href="https://keithxc.github.io/agyd/" />
   <link rel="icon" type="image/svg+xml" href="assets/agyd-icon.svg" />
-  <link rel="stylesheet" href="style.css" />
+  <link rel="preload" href="assets/fonts/instrument-serif-regular-latin.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="assets/fonts/instrument-serif-italic-latin.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="stylesheet" href="style.css?v=20261225b" />
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden" data-i18n="a11y.skip">Skip to main content</a>
 
-  <header class="topbar">
+  <header class="topbar" id="topBar">
     <div class="wrap topbar-inner">
-      <div class="topbar-brand-group">
-        <a class="back-home" href="https://keithxc.github.io/" data-i18n="nav.home">← KeithMo</a>
-        <span class="brand-sep" aria-hidden="true">/</span>
-        <a class="brand" href="#top">
-          <img src="assets/agyd-icon.svg" width="30" height="30" alt="" class="brand-icon" />
-          <span class="brand-name">agyd</span>
-          <span class="brand-ver">v0.2.0</span>
+      <div class="brand-cluster">
+        <a class="brand" href="#top" aria-label="agyd top">
+          <span class="app-icon app-icon-xs">
+            <img src="assets/agyd-icon.svg" width="32" height="32" alt="" />
+          </span>
+          <span class="brand-wordmark">
+            <span class="brand-name">agyd</span>
+            <span class="brand-handle">/ v0.2.0</span>
+          </span>
+        </a>
+        <a class="home-crumb" href="/">
+          <span aria-hidden="true">←</span>
+          <span data-i18n="nav.home">KeithMo</span>
         </a>
       </div>
 
@@ -36,30 +46,41 @@
         <a href="#preview" data-i18n="nav.preview">TUI Tour</a>
         <a href="#features" data-i18n="nav.features">Features</a>
         <a href="#quickstart" data-i18n="nav.quickstart">Quick Start</a>
-        <a href="#shortcuts" data-i18n="nav.shortcuts">Shortcuts</a>
+        <a href="#shortcuts" data-i18n="nav.shortcuts">Controls</a>
         <a href="#architecture" data-i18n="nav.arch">Architecture</a>
       </nav>
 
       <div class="topbar-actions">
-        <button type="button" id="langToggle" class="ctl-btn lang-btn" aria-label="Switch language to Traditional Chinese">
-          <span class="lang-pill-label" data-i18n="nav.langToggle">繁中</span>
-        </button>
-
         <button type="button" id="themeToggle" class="icon-btn theme-toggle">
           <span class="theme-opt-light">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="4" />
               <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
             </svg>
             <span class="visually-hidden" data-i18n="theme.toLight">Switch to light theme</span>
           </span>
           <span class="theme-opt-dark">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
             </svg>
             <span class="visually-hidden" data-i18n="theme.toDark">Switch to dark theme</span>
           </span>
         </button>
+
+        <label class="visually-hidden" for="langPicker" data-i18n="nav.languageLabel">Language</label>
+        <span class="lang-wrap">
+          <select id="langPicker" class="lang-select">
+            <option value="en">English</option>
+            <option value="zh-TW">繁體中文（台灣）</option>
+            <option value="ja">日本語</option>
+            <option value="ko">한국어</option>
+            <option value="de">Deutsch</option>
+            <option value="es">Español</option>
+          </select>
+          <svg class="lang-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4.5 6.5 8 10l3.5-3.5" />
+          </svg>
+        </span>
 
         <a class="nav-cta" href="https://github.com/keithxc/agyd" rel="noopener noreferrer">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
@@ -67,49 +88,92 @@
           </svg>
           <span>GitHub</span>
         </a>
+
+        <button type="button" id="menuToggle" class="icon-btn menu-toggle" aria-label="Open navigation menu" data-i18n-aria="nav.openMenu" aria-expanded="false" aria-controls="navDrawer">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7" />
+            <line x1="4" y1="12" x2="20" y2="12" />
+            <line x1="4" y1="17" x2="20" y2="17" />
+          </svg>
+        </button>
       </div>
     </div>
   </header>
 
+  <dialog class="drawer" id="navDrawer" aria-label="Navigation menu" data-i18n-aria="nav.drawerLabel">
+    <div class="drawer-scroller">
+      <nav class="drawer-sheet" aria-label="Mobile">
+        <div class="drawer-head">
+          <span class="drawer-brand">
+            <span class="app-icon app-icon-xs">
+              <img src="assets/agyd-icon.svg" width="28" height="28" alt="" />
+            </span>
+            <span class="drawer-title">agyd</span>
+          </span>
+          <button type="button" id="drawerClose" class="icon-btn" aria-label="Close navigation menu" data-i18n-aria="nav.closeMenu" autofocus>
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+              <line x1="6" y1="6" x2="18" y2="18" />
+              <line x1="18" y1="6" x2="6" y2="18" />
+            </svg>
+          </button>
+        </div>
+        <ul class="drawer-list" role="list">
+          <li><a href="#preview" data-i18n="nav.preview">TUI Tour</a></li>
+          <li><a href="#features" data-i18n="nav.features">Features</a></li>
+          <li><a href="#quickstart" data-i18n="nav.quickstart">Quick Start</a></li>
+          <li><a href="#shortcuts" data-i18n="nav.shortcuts">Controls</a></li>
+          <li><a href="#architecture" data-i18n="nav.arch">Architecture</a></li>
+        </ul>
+        <div class="drawer-divider" aria-hidden="true"></div>
+        <ul class="drawer-list drawer-list-sub" role="list">
+          <li><a href="/" data-i18n="footer.home">KeithMo Home</a></li>
+          <li><a href="https://github.com/keithxc/agyd" rel="noopener noreferrer">GitHub (keithxc/agyd) ↗</a></li>
+          <li><a href="https://github.com/keithxc/agyd/blob/main/LICENSE" rel="noopener noreferrer" data-i18n="footer.license">MIT License</a></li>
+        </ul>
+      </nav>
+    </div>
+  </dialog>
+
   <main id="top">
-    <!-- Hero -->
+    <!-- Poetic Editorial Hero -->
     <section class="hero">
-      <div class="wrap hero-inner">
-        <div class="hero-copy">
-          <p class="eyebrow" data-i18n="hero.eyebrow">Python 3.10+ Stdlib · Zero Dependencies · MIT Open Source</p>
+      <div class="wrap">
+        <div class="hero-stage">
+          <div class="hero-seal">
+            <span class="hero-emblem">
+              <img src="assets/agyd-icon.svg" width="70" height="70" alt="agyd terminal emblem" fetchpriority="high" />
+            </span>
+            <p class="eyebrow" data-i18n="hero.eyebrow">Python 3.10+ Stdlib · Zero Dependencies · MIT Open Source</p>
+          </div>
+
           <h1 id="main-content" tabindex="-1">
-            <span data-i18n="hero.titleLead">Control Antigravity Desktop from </span>
-            <span class="title-accent" data-i18n="hero.titleAccent">any SSH terminal.</span>
+            <span data-i18n="hero.titleLead">Antigravity Desktop from </span><em class="serif-italic" data-i18n="hero.titleAccent">any SSH terminal.</em>
           </h1>
+
           <p class="hero-lead" data-i18n="hero.lead">
             A fast, Neovim-styled Curses TUI &amp; CLI that attaches straight to your live Antigravity Desktop session — full SGR 1006 mouse &amp; keyboard parity, Desktop folder grouping, multi-line queue with send-now injection, and SSH-friendly OSC 52 copy.
           </p>
 
           <div class="hero-cta">
-            <a class="btn btn-primary" href="#quickstart" data-i18n="hero.ctaStart">Get Started</a>
-            <a class="btn btn-secondary" href="https://github.com/keithxc/agyd" rel="noopener noreferrer" data-i18n="hero.ctaRepo">View on GitHub ↗</a>
+            <a class="btn btn-primary" href="#quickstart" data-i18n="hero.ctaStart">Quick Start</a>
+            <a class="btn btn-secondary" href="https://github.com/keithxc/agyd" rel="noopener noreferrer" data-i18n="hero.ctaRepo">GitHub Repository</a>
+            <a class="btn-editorial" href="/"><span data-i18n="hero.ctaHome">All Software by KeithMo</span> <span aria-hidden="true">↗</span></a>
           </div>
-
-          <ul class="hero-metrics" role="list">
-            <li><strong>0</strong> <span data-i18n="hero.m1">Third-party packages</span></li>
-            <li><strong>6</strong> <span data-i18n="hero.m2">Neovim 256-color palettes</span></li>
-            <li><strong>100%</strong> <span data-i18n="hero.m3">Live Desktop sync (SSE)</span></li>
-          </ul>
         </div>
 
-        <!-- Interactive Terminal Preview -->
-        <div class="tui-showcase" id="preview" data-tui-theme="tokyonight">
-          <div class="tui-chrome">
-            <span class="chrome-dots" aria-hidden="true">
-              <span class="dot dot-red"></span>
-              <span class="dot dot-amber"></span>
-              <span class="dot dot-green"></span>
-            </span>
-            <span class="chrome-title">ssh -t desktop-host agyd — 168×44 (SGR 1006)</span>
-            <span class="chrome-badge">OSC 52</span>
+        <!-- Archival Showcase Shelf wrapping the Interactive Terminal Preview -->
+        <aside class="directory-shelf" id="preview" aria-label="Interactive Terminal Tour">
+          <div class="shelf-head">
+            <span class="shelf-label" data-i18n="hero.shelfTitle">Interactive Terminal Tour</span>
+            <ul class="hero-stats" role="list">
+              <li><strong data-i18n="hero.stat1Num">0</strong> <span data-i18n="hero.stat1Label">Third-party packages</span></li>
+              <li><strong data-i18n="hero.stat2Num">6</strong> <span data-i18n="hero.stat2Label">Neovim 256-color palettes</span></li>
+              <li><strong data-i18n="hero.stat3Num">100%</strong> <span data-i18n="hero.stat3Label">Live Desktop sync (SSE)</span></li>
+            </ul>
           </div>
 
-          <div class="tui-tablist-wrap">
+          <!-- Editorial Underline Tablist (tabs guide) -->
+          <div class="tui-tablist-shell">
             <div class="tui-tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Interactive TUI views" data-i18n-aria="tabs.aria">
               <button type="button" role="tab" id="tab-split" aria-selected="true" focusgroupstart data-i18n="tabs.split">Split Workspace</button>
               <button type="button" role="tab" id="tab-popovers" aria-selected="false" data-i18n="tabs.popovers">Top Bar Popovers</button>
@@ -119,255 +183,291 @@
             </div>
           </div>
 
-          <div class="tui-stage">
-            <!-- Panel 1: Split Workspace -->
-            <div class="tui-panel" role="tabpanel" aria-labelledby="tab-split" tabindex="0">
-              <div class="tui-screen">
-                <div class="term-topbar">
-                  <span class="t-accent">● agyd</span>
-                  <span class="t-muted">127.0.0.1:8780</span>
-                  <span class="term-pills">
-                    <span class="t-pill t-green">[Turbo▾]</span>
-                    <span class="t-pill t-cyan">[Neon High▾]</span>
-                    <span class="t-pill">[视图▾]</span>
-                    <span class="t-pill">[复制▾]</span>
-                    <span class="t-pill">[菜单▾]</span>
-                  </span>
-                </div>
-                <div class="term-split">
-                  <div class="term-sidebar">
-                    <div class="t-head t-purple">╭─ 项目目录 (Ctrl-P +) ─╮</div>
-                    <div class="t-row t-amber">▾ ★ 置顶对话 (1)</div>
-                    <div class="t-row t-active">  ● agyd TUI 开源与 Pages</div>
-                    <div class="t-row t-purple">▾ 📁 agyd (3)</div>
-                    <div class="t-row">  ○ SGR 1006 宽屏鼠标支持</div>
-                    <div class="t-row">  ○ OSC 52 SSH 剪贴板</div>
-                    <div class="t-row t-purple">▾ 📁 deskport (2)</div>
-                    <div class="t-row t-muted">  ○ Wayland 硬件编码验证</div>
-                    <div class="t-row t-purple">▸ 📁 silexnib (4)</div>
-                    <div class="t-foot t-muted">╰─ j/k 移动 · Click 切换 ─╯</div>
+          <div class="tui-showcase" id="tuiShowcase" data-tui-theme="tokyonight">
+            <div class="tui-chrome">
+              <span class="chrome-dots" aria-hidden="true">
+                <span class="dot dot-red"></span>
+                <span class="dot dot-amber"></span>
+                <span class="dot dot-green"></span>
+              </span>
+              <span class="chrome-title">ssh -t desktop-host agyd — 168×44 (SGR 1006)</span>
+              <span class="chrome-badge">OSC 52</span>
+            </div>
+
+            <div class="tui-stage">
+              <!-- Panel 1: Split Workspace -->
+              <div class="tui-panel" role="tabpanel" aria-labelledby="tab-split" tabindex="0">
+                <div class="tui-screen">
+                  <div class="term-topbar">
+                    <span class="t-accent">● agyd</span>
+                    <span class="t-muted">127.0.0.1:8780</span>
+                    <span class="term-pills">
+                      <span class="t-pill t-green">[Turbo▾]</span>
+                      <span class="t-pill t-cyan">[Neon High▾]</span>
+                      <span class="t-pill">[View▾]</span>
+                      <span class="t-pill">[Copy▾]</span>
+                      <span class="t-pill">[Menu▾]</span>
+                    </span>
                   </div>
-                  <div class="term-chat">
-                    <div class="t-todo-bar t-cyan">▸ TODO 3/5 · 点击或 Ctrl-T 展开进度清單</div>
-                    <div class="t-msg-head"><span class="t-cyan">▸ 你 (14:52)</span> <span class="t-action">[复制]</span></div>
-                    <div class="t-body">把 agyd 整理成开源项目，加一个 GitHub Pages 展示页。</div>
-                    <div class="t-msg-head"><span class="t-green">◆ AGY [Neon High] (14:53)</span> <span class="t-action">[复制]</span></div>
-                    <div class="t-thought">▸ 💭 思考过程 (点击展开 · 4 个工具调用)</div>
-                    <div class="t-body">已完成 MIT 许可、脱敏审计与 11 项回归测试，正在构建 Pages 站点：</div>
-                    <div class="t-code-top">╭─ bash ──────────────────────── <span class="t-action">[复制代码]</span></div>
-                    <div class="t-code">│ ssh -t desktop-host agyd</div>
-                    <div class="t-code-bot">╰──────────────────────────────────────────</div>
-                    <div class="t-input">
-                      <span class="t-accent">❯</span> <span class="t-muted">Enter 发送 · Ctrl-J 换行 · / 命令面板</span><span class="t-cursor" aria-hidden="true">█</span>
+                  <div class="term-split">
+                    <div class="term-sidebar">
+                      <div class="t-head t-purple">╭─ Projects (Ctrl-P +) ─╮</div>
+                      <div class="t-row t-amber">▾ ★ Pinned (1)</div>
+                      <div class="t-row t-active">  ● agyd OSS &amp; Pages</div>
+                      <div class="t-row t-purple">▾ 📁 agyd (3)</div>
+                      <div class="t-row">  ○ SGR 1006 wide mouse</div>
+                      <div class="t-row">  ○ OSC 52 clipboard</div>
+                      <div class="t-row t-purple">▾ 📁 deskport (2)</div>
+                      <div class="t-row t-muted">  ○ Wayland capture check</div>
+                      <div class="t-row t-purple">▸ 📁 silexnib (4)</div>
+                      <div class="t-foot t-muted">╰─ j/k · Click switch ─╯</div>
+                    </div>
+                    <div class="term-chat">
+                      <div class="t-todo-bar t-cyan">▸ TODO 3/5 · Click or Ctrl-T to expand checklist</div>
+                      <div class="t-msg-head"><span class="t-cyan">▸ You (14:52)</span> <span class="t-action">[Copy]</span></div>
+                      <div class="t-body">Open-source agyd under MIT and link its Pages site to the homepage.</div>
+                      <div class="t-msg-head"><span class="t-green">◆ AGY [Neon High] (14:53)</span> <span class="t-action">[Copy]</span></div>
+                      <div class="t-thought">▸ 💭 Thinking trace (click or Ctrl-R · 4 tool calls)</div>
+                      <div class="t-body">Sanitized config strings, verified 11/11 pytest cases, and published Pages:</div>
+                      <div class="t-code-top">╭─ bash ──────────────────────── <span class="t-action">[Copy Code]</span></div>
+                      <div class="t-code">│ ssh -t desktop-host agyd</div>
+                      <div class="t-code-bot">╰──────────────────────────────────────────</div>
+                      <div class="t-input">
+                        <span class="t-accent">❯</span> <span class="t-muted">Enter send · Ctrl-J newline · / palette</span><span class="t-cursor" aria-hidden="true">█</span>
+                      </div>
                     </div>
                   </div>
-                </div>
-                <div class="term-lualine">
-                  <span class="ll-mode">INSERT</span>
-                  <span class="ll-seg">⎇ main</span>
-                  <span class="ll-mid">agyd · 11/11 tests passed</span>
-                  <span class="ll-theme">tokyonight-night</span>
-                </div>
-              </div>
-            </div>
-
-            <!-- Panel 2: Top Bar Popovers -->
-            <div class="tui-panel" role="tabpanel" aria-labelledby="tab-popovers" hidden="until-found">
-              <div class="tui-screen">
-                <div class="term-topbar">
-                  <span class="t-accent">● agyd</span>
-                  <span class="t-muted">SGR 1006 (&gt;95 cols)</span>
-                  <span class="term-pills">
-                    <span class="t-pill t-pill-open">[Turbo▾]</span>
-                    <span class="t-pill t-cyan">[Neon High▾]</span>
-                    <span class="t-pill">[视图▾]</span>
-                    <span class="t-pill">[复制▾]</span>
-                    <span class="t-pill">[菜单▾]</span>
-                  </span>
-                </div>
-                <div class="term-popover-scene">
-                  <div class="term-bg-dim">
-                    <div class="t-muted">╭─ 对话区 (任意超宽列位置均可精确点击) ───────────────────────╮</div>
-                    <div class="t-muted">│ 默认透传桌面 Turbo / Auto / Review 策略，无需重复弹窗确认 │</div>
-                    <div class="t-muted">╰─────────────────────────────────────────────────────────────╯</div>
-                  </div>
-                  <div class="term-popover-box">
-                    <div class="t-pop-head">╭─ 权限模式 (点击切换) ─────────────── [✕]╮</div>
-                    <div class="t-pop-row t-active">│ ● Turbo 透传 (遵循桌面预设，不额外拦截) │</div>
-                    <div class="t-pop-row">│ ○ 终端拦截 (在 TUI 内逐条确认敏感工具)  │</div>
-                    <div class="t-pop-sep">├─────────────────────────────────────────┤</div>
-                    <div class="t-pop-row t-muted">│ 桌面当前策略: Turbo · Ctrl-K 快速切换   │</div>
-                    <div class="t-pop-foot">╰─────────────────────────────────────────╯</div>
+                  <div class="term-lualine">
+                    <span class="ll-mode">INSERT</span>
+                    <span class="ll-seg">⎇ main</span>
+                    <span class="ll-mid">agyd · 11/11 tests passed</span>
+                    <span class="ll-theme">tokyonight-night</span>
                   </div>
                 </div>
-                <div class="term-lualine">
-                  <span class="ll-mode ll-mode-purple">MENU</span>
-                  <span class="ll-seg">col 171 · row 0</span>
-                  <span class="ll-mid">Esc 或点空白处关闭下拉菜单</span>
-                  <span class="ll-theme">SGR 1006</span>
-                </div>
               </div>
-            </div>
 
-            <!-- Panel 3: Queue & Send Now -->
-            <div class="tui-panel" role="tabpanel" aria-labelledby="tab-queue" hidden="until-found">
-              <div class="tui-screen">
-                <div class="term-topbar">
-                  <span class="t-green">● RUNNING</span>
-                  <span class="t-muted">run_command: pytest -v</span>
-                  <span class="term-pills">
-                    <span class="t-pill t-green">[Turbo▾]</span>
-                    <span class="t-pill t-cyan">[Neon High▾]</span>
-                    <span class="t-pill">[菜单▾]</span>
-                  </span>
-                </div>
-                <div class="term-body-stack">
-                  <div class="t-body">正在执行单元测试并检查 Git 差异，你可以提前输入下一条指令：</div>
-                  <div class="t-queue-card">
-                    <div class="t-queue-head">
-                      <span class="t-amber">⏳ 待发队列 (1)</span>
-                      <span class="t-queue-btns">
-                        <span class="t-btn-green">[⚡ 立即发送 Ctrl-G]</span>
-                        <span class="t-btn-red">[✕ 清空]</span>
-                      </span>
+              <!-- Panel 2: Top Bar Popovers -->
+              <div class="tui-panel" role="tabpanel" aria-labelledby="tab-popovers" hidden="until-found">
+                <div class="tui-screen">
+                  <div class="term-topbar">
+                    <span class="t-accent">● agyd</span>
+                    <span class="t-muted">SGR 1006 (&gt;95 cols)</span>
+                    <span class="term-pills">
+                      <span class="t-pill t-pill-open">[Turbo▾]</span>
+                      <span class="t-pill t-cyan">[Neon High▾]</span>
+                      <span class="t-pill">[View▾]</span>
+                      <span class="t-pill">[Copy▾]</span>
+                      <span class="t-pill">[Menu▾]</span>
+                    </span>
+                  </div>
+                  <div class="term-popover-scene">
+                    <div class="term-bg-dim">
+                      <div class="t-muted">╭─ Viewport (wide-screen columns past col 95 clickable) ──────╮</div>
+                      <div class="t-muted">│ Defaults to Desktop Turbo / Auto / Review pass-through      │</div>
+                      <div class="t-muted">╰─────────────────────────────────────────────────────────────╯</div>
                     </div>
-                    <div class="t-body">测完顺手把 docs/style.css 里的响应式表格容器断点也检查一下。</div>
+                    <div class="term-popover-box">
+                      <div class="t-pop-head">╭─ Permission Mode (click) ─────────── [✕]╮</div>
+                      <div class="t-pop-row t-active">│ ● Turbo pass-through (Desktop preset)   │</div>
+                      <div class="t-pop-row">│ ○ Terminal intercept (approve in TUI)   │</div>
+                      <div class="t-pop-sep">├─────────────────────────────────────────┤</div>
+                      <div class="t-pop-row t-muted">│ Desktop policy: Turbo · Ctrl-K toggle   │</div>
+                      <div class="t-pop-foot">╰─────────────────────────────────────────╯</div>
+                    </div>
                   </div>
-                  <div class="t-composer-multi">
-                    <div class="t-muted">╭─ 多行输入 (Shift+Enter / Ctrl-J 换行 · 支持括号粘贴) ──╮</div>
-                    <div>│ <span class="t-accent">1</span> 再补充两条验收要求：</div>
-                    <div>│ <span class="t-accent">2</span> 1. 确保暗/亮主题对比度达标</div>
-                    <div>│ <span class="t-accent">3</span> 2. 推完后校验 GitHub Pages HTTP 200<span class="t-cursor" aria-hidden="true">█</span></div>
-                    <div class="t-muted">╰────────────────────────────────────────────────────────╯</div>
+                  <div class="term-lualine">
+                    <span class="ll-mode ll-mode-purple">MENU</span>
+                    <span class="ll-seg">col 171 · row 0</span>
+                    <span class="ll-mid">Esc or click outside to dismiss popover</span>
+                    <span class="ll-theme">SGR 1006</span>
                   </div>
                 </div>
-                <div class="term-lualine">
-                  <span class="ll-mode ll-mode-green">RUNNING</span>
-                  <span class="ll-seg">queue: 1</span>
-                  <span class="ll-mid">Enter 排队 · Ctrl-G 立即插队发送</span>
-                  <span class="ll-theme">bracketed-paste</span>
+              </div>
+
+              <!-- Panel 3: Queue & Send Now -->
+              <div class="tui-panel" role="tabpanel" aria-labelledby="tab-queue" hidden="until-found">
+                <div class="tui-screen">
+                  <div class="term-topbar">
+                    <span class="t-green">● RUNNING</span>
+                    <span class="t-muted">run_command: pytest -v</span>
+                    <span class="term-pills">
+                      <span class="t-pill t-green">[Turbo▾]</span>
+                      <span class="t-pill t-cyan">[Neon High▾]</span>
+                      <span class="t-pill">[Menu▾]</span>
+                    </span>
+                  </div>
+                  <div class="term-body-stack">
+                    <div class="t-body">Running unit tests and checking Git diff — type your next prompt anytime:</div>
+                    <div class="t-queue-card">
+                      <div class="t-queue-head">
+                        <span class="t-amber">⏳ Queued (1)</span>
+                        <span class="t-queue-btns">
+                          <span class="t-btn-green">[⚡ Send Now Ctrl-G]</span>
+                          <span class="t-btn-red">[✕ Clear]</span>
+                        </span>
+                      </div>
+                      <div class="t-body">After pytest passes, verify the 6-language i18n dictionary syntax too.</div>
+                    </div>
+                    <div class="t-composer-multi">
+                      <div class="t-muted">╭─ Multi-line composer (Shift+Enter / Ctrl-J / bracketed paste) ─╮</div>
+                      <div>│ <span class="t-accent">1</span> Two quick release checks:</div>
+                      <div>│ <span class="t-accent">2</span> 1. Verify warm archival paper &amp; pure black dark mode</div>
+                      <div>│ <span class="t-accent">3</span> 2. Confirm HTTP 200 on GitHub Pages<span class="t-cursor" aria-hidden="true">█</span></div>
+                      <div class="t-muted">╰────────────────────────────────────────────────────────────────╯</div>
+                    </div>
+                  </div>
+                  <div class="term-lualine">
+                    <span class="ll-mode ll-mode-green">RUNNING</span>
+                    <span class="ll-seg">queue: 1</span>
+                    <span class="ll-mid">Enter queues · Ctrl-G injects immediately</span>
+                    <span class="ll-theme">bracketed-paste</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Panel 4: TODO & Thoughts -->
+              <div class="tui-panel" role="tabpanel" aria-labelledby="tab-todo" hidden="until-found">
+                <div class="tui-screen">
+                  <div class="term-topbar">
+                    <span class="t-accent">● agyd</span>
+                    <span class="t-muted">Live Steps &amp; Checklist</span>
+                    <span class="term-pills">
+                      <span class="t-pill t-cyan">[View▾]</span>
+                      <span class="t-pill">[Menu▾]</span>
+                    </span>
+                  </div>
+                  <div class="term-body-stack">
+                    <div class="t-todo-card">
+                      <div class="t-cyan">▾ TODO Checklist (3/5) · Ctrl-T or click to fold</div>
+                      <div class="t-green">  ✓ 1. Audit private hostnames &amp; add MIT License</div>
+                      <div class="t-green">  ✓ 2. Pass 11/11 pytest regression checks</div>
+                      <div class="t-amber">  ◐ 3. Align Pages typography with KeithMo monograph</div>
+                      <div class="t-muted">  ○ 4. Bundle 6-language i18n (EN/TW/JA/KO/DE/ES)</div>
+                      <div class="t-muted">  ○ 5. Verify live GitHub Pages HTTP 200</div>
+                    </div>
+                    <div class="t-thought-card">
+                      <div class="t-purple">▾ 💭 Thinking trace (click or Ctrl-R to fold)</div>
+                      <div class="t-muted">  │ Reusing Instrument Serif (SIL OFL) and archival paper tokens</div>
+                      <div class="t-muted">  │ keeps /agyd/ visually seamless with keithxc.github.io.</div>
+                      <div class="t-cyan">  └ ⚡ read_file: style.css · run_command: pytest -v</div>
+                    </div>
+                  </div>
+                  <div class="term-lualine">
+                    <span class="ll-mode">INSERT</span>
+                    <span class="ll-seg">TODO 3/5</span>
+                    <span class="ll-mid">Panel &amp; model preferences remembered automatically</span>
+                    <span class="ll-theme">config 0600</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Panel 5: OSC 52 & Select -->
+              <div class="tui-panel" role="tabpanel" aria-labelledby="tab-copy" hidden="until-found">
+                <div class="tui-screen">
+                  <div class="term-topbar">
+                    <span class="t-amber">● SELECT MODE (F3)</span>
+                    <span class="t-muted">Mouse capture released · drag to select natively</span>
+                    <span class="term-pills">
+                      <span class="t-pill t-amber">[Esc resume]</span>
+                    </span>
+                  </div>
+                  <div class="term-body-stack">
+                    <div class="t-msg-head"><span class="t-green">◆ AGY (14:58)</span> <span class="t-action t-action-ok">[✓ Copied via OSC 52]</span></div>
+                    <div class="t-body">Copy clean, unwrapped output straight over SSH:</div>
+                    <div class="t-body">• Click <span class="t-cyan">[Copy]</span> on any message header or <span class="t-cyan">[Copy Code]</span> on any fence to emit OSC 52 straight to your local clipboard (Windows Terminal, iTerm2, Ghostty, WezTerm, tmux).</div>
+                    <div class="t-body">• Press <span class="t-amber">F3</span> to hide chrome and release mouse capture for pure native drag-selection, or hold <span class="t-amber">Shift + drag</span> in normal mode.</div>
+                  </div>
+                  <div class="term-lualine">
+                    <span class="ll-mode ll-mode-amber">SELECT</span>
+                    <span class="ll-seg">OSC 52 + pbcopy</span>
+                    <span class="ll-mid">Press F3 or Esc to restore mouse mode</span>
+                    <span class="ll-theme">zero-wrap</span>
+                  </div>
                 </div>
               </div>
             </div>
 
-            <!-- Panel 4: TODO & Thoughts -->
-            <div class="tui-panel" role="tabpanel" aria-labelledby="tab-todo" hidden="until-found">
-              <div class="tui-screen">
-                <div class="term-topbar">
-                  <span class="t-accent">● agyd</span>
-                  <span class="t-muted">Live Steps &amp; Checklist</span>
-                  <span class="term-pills">
-                    <span class="t-pill t-cyan">[视图▾]</span>
-                    <span class="t-pill">[菜单▾]</span>
-                  </span>
-                </div>
-                <div class="term-body-stack">
-                  <div class="t-todo-card">
-                    <div class="t-cyan">▾ TODO 进度清单 (3/5) · Ctrl-T 或点击收起</div>
-                    <div class="t-green">  ✓ 1. 审计私有主机名并添加 MIT License</div>
-                    <div class="t-green">  ✓ 2. 跑通 11 项 pytest 单元测试</div>
-                    <div class="t-amber">  ◐ 3. 构建双语 GitHub Pages 展示页</div>
-                    <div class="t-muted">  ○ 4. 公开仓库并开启 main /docs Pages</div>
-                    <div class="t-muted">  ○ 5. 接入 keithxc.github.io 首页目录</div>
-                  </div>
-                  <div class="t-thought-card">
-                    <div class="t-purple">▾ 💭 思考过程 (点击或 Ctrl-R 折叠)</div>
-                    <div class="t-muted">  │ 检查了 keithxc.github.io 的 5 语言 i18n 字典与卡片栅格，</div>
-                    <div class="t-muted">  │ 将 agyd 加入 Featured Software 可使 2 列布局恰好对齐为 4×2。</div>
-                    <div class="t-cyan">  └ ⚡ read_file: style.css · run_command: pytest -v</div>
-                  </div>
-                </div>
-                <div class="term-lualine">
-                  <span class="ll-mode">INSERT</span>
-                  <span class="ll-seg">TODO 3/5</span>
-                  <span class="ll-mid">思考过程与进度记忆自动持久化</span>
-                  <span class="ll-theme">config 0600</span>
-                </div>
-              </div>
-            </div>
-
-            <!-- Panel 5: OSC 52 & Select -->
-            <div class="tui-panel" role="tabpanel" aria-labelledby="tab-copy" hidden="until-found">
-              <div class="tui-screen">
-                <div class="term-topbar">
-                  <span class="t-amber">● SELECT MODE (F3)</span>
-                  <span class="t-muted">鼠标捕获已释放 · 直接拖选原生复制</span>
-                  <span class="term-pills">
-                    <span class="t-pill t-amber">[Esc 返回]</span>
-                  </span>
-                </div>
-                <div class="term-body-stack">
-                  <div class="t-msg-head"><span class="t-green">◆ AGY (14:58)</span> <span class="t-action t-action-ok">[✓ 已通过 OSC 52 复制]</span></div>
-                  <div class="t-body">无需离开 SSH 会话或破坏排版：</div>
-                  <div class="t-body">• 点击任意消息头的 <span class="t-cyan">[复制]</span> 或代码块的 <span class="t-cyan">[复制代码]</span>，直接发送 OSC 52 序列写入本地剪贴板（兼容 Windows Terminal、iTerm2、Ghostty、WezTerm、tmux）。</div>
-                  <div class="t-body">• 按 <span class="t-amber">F3</span> 进入纯净选择模式，自动隐藏侧边栏并释放终端鼠标捕获，原生拖选无框线干扰；或在常规模式下按住 <span class="t-amber">Shift + 拖动</span>。</div>
-                </div>
-                <div class="term-lualine">
-                  <span class="ll-mode ll-mode-amber">SELECT</span>
-                  <span class="ll-seg">OSC 52 + pbcopy</span>
-                  <span class="ll-mid">按 F3 或 Esc 恢复鼠标交互</span>
-                  <span class="ll-theme">zero-wrap</span>
-                </div>
-              </div>
+            <!-- 6 Neovim Palette Swatches -->
+            <div class="tui-theme-bar" role="group" aria-label="Preview Neovim terminal palettes" data-i18n-aria="palette.aria">
+              <span class="palette-label" data-i18n="palette.label">Neovim Palette</span>
+              <button type="button" class="swatch-btn" data-set-tui-theme="tokyonight" aria-pressed="true">TokyoNight</button>
+              <button type="button" class="swatch-btn" data-set-tui-theme="catppuccin" aria-pressed="false">Catppuccin</button>
+              <button type="button" class="swatch-btn" data-set-tui-theme="kanagawa" aria-pressed="false">Kanagawa</button>
+              <button type="button" class="swatch-btn" data-set-tui-theme="gruvbox" aria-pressed="false">Gruvbox</button>
+              <button type="button" class="swatch-btn" data-set-tui-theme="rose-pine" aria-pressed="false">Rosé Pine</button>
+              <button type="button" class="swatch-btn" data-set-tui-theme="everforest" aria-pressed="false">Everforest</button>
             </div>
           </div>
 
-          <!-- Theme Preview Swatches -->
-          <div class="tui-theme-bar" role="group" aria-label="Preview Neovim terminal palettes" data-i18n-aria="palette.aria">
-            <span class="palette-label" data-i18n="palette.label">Neovim Palette:</span>
-            <button type="button" class="swatch-btn" data-set-tui-theme="tokyonight" aria-pressed="true">TokyoNight</button>
-            <button type="button" class="swatch-btn" data-set-tui-theme="catppuccin" aria-pressed="false">Catppuccin</button>
-            <button type="button" class="swatch-btn" data-set-tui-theme="kanagawa" aria-pressed="false">Kanagawa</button>
-            <button type="button" class="swatch-btn" data-set-tui-theme="gruvbox" aria-pressed="false">Gruvbox</button>
-            <button type="button" class="swatch-btn" data-set-tui-theme="rose-pine" aria-pressed="false">Rosé Pine</button>
-            <button type="button" class="swatch-btn" data-set-tui-theme="everforest" aria-pressed="false">Everforest</button>
-          </div>
-        </div>
+          <p class="dock-hint" data-i18n="shelf.hint">Switch views above or preview all six built-in Neovim 256-color themes.</p>
+        </aside>
       </div>
     </section>
 
-    <!-- Features -->
+    <!-- Section I: Capabilities -->
     <section class="section" id="features">
       <div class="wrap">
         <div class="section-head">
-          <span class="section-kicker">01 · CAPABILITIES</span>
-          <h2 data-i18n="feat.heading">Built for real SSH &amp; Neovim workflows</h2>
-          <p class="section-sub" data-i18n="feat.sub">Everything stays synced with Antigravity Desktop — no separate CLI history, no heavy JS runtime, no broken wide-screen clicks.</p>
+          <div class="section-title-group">
+            <span class="section-numeral" aria-hidden="true">I</span>
+            <div>
+              <h2 data-i18n="feat.heading">Capabilities</h2>
+              <p class="section-sub" data-i18n="feat.sub">Everything stays synced with Antigravity Desktop — no separate CLI history, no heavy JS runtime, no broken wide-screen clicks.</p>
+            </div>
+          </div>
         </div>
 
-        <div class="feature-grid">
+        <div class="cards-grid">
           <article class="feature-card">
-            <span class="feat-tag">SGR 1006 + Vim</span>
+            <div class="feature-card-top">
+              <span class="badge badge-accent" data-i18n="feat.f1.tag">SGR 1006 · Vim</span>
+              <span class="card-index" aria-hidden="true">01</span>
+            </div>
             <h3 data-i18n="feat.f1.title">Full Mouse &amp; Keyboard Parity</h3>
             <p data-i18n="feat.f1.desc">Native SGR 1006 extended mouse works smoothly past column 95 on ultrawide monitors. Every top-bar pill opens an anchored dropdown popover; every sidebar row, approval card, and dialog works via click, wheel, or Vim keys.</p>
           </article>
 
           <article class="feature-card">
-            <span class="feat-tag">Desktop Folders</span>
+            <div class="feature-card-top">
+              <span class="badge badge-accent" data-i18n="feat.f2.tag">Desktop Folders</span>
+              <span class="card-index" aria-hidden="true">02</span>
+            </div>
             <h3 data-i18n="feat.f2.title">Aligned Project Folder Tree</h3>
             <p data-i18n="feat.f2.desc">Groups conversations by your real Antigravity Desktop projects and pinned threads. Press Ctrl-P or run agyd add-project to register any local directory as a project without leaving the terminal.</p>
           </article>
 
           <article class="feature-card">
-            <span class="feat-tag">Composer + Queue</span>
+            <div class="feature-card-top">
+              <span class="badge badge-accent" data-i18n="feat.f3.tag">Composer · Queue</span>
+              <span class="card-index" aria-hidden="true">03</span>
+            </div>
             <h3 data-i18n="feat.f3.title">Multi-Line Input &amp; Send-Now Queue</h3>
             <p data-i18n="feat.f3.desc">Supports Shift+Enter, Ctrl-J, trailing backslash continuation, and bracketed multi-line paste. While a turn is running, Enter queues your follow-up and Ctrl-G or clicking Send Now injects immediately.</p>
           </article>
 
           <article class="feature-card">
-            <span class="feat-tag">Live Visibility</span>
-            <h3 data-i18n="feat.f4.title">Expandable TODO &amp; Thinking Accordions</h3>
+            <div class="feature-card-top">
+              <span class="badge badge-accent" data-i18n="feat.f4.tag">Live Visibility</span>
+              <span class="card-index" aria-hidden="true">04</span>
+            </div>
+            <h3 data-i18n="feat.f4.title">Expandable TODO &amp; Thinking Traces</h3>
             <p data-i18n="feat.f4.desc">Track live task checklists from the top TODO bar (Ctrl-T) and inspect reasoning traces or tool summaries inline (Ctrl-R or click). Preview Markdown artifacts with one-click Proceed approval and colorized Git diffs.</p>
           </article>
 
           <article class="feature-card">
-            <span class="feat-tag">Turbo / Review</span>
+            <div class="feature-card-top">
+              <span class="badge badge-accent" data-i18n="feat.f5.tag">Turbo · Review</span>
+              <span class="card-index" aria-hidden="true">05</span>
+            </div>
             <h3 data-i18n="feat.f5.title">Non-Intrusive Permission Control</h3>
             <p data-i18n="feat.f5.desc">Defaults to Turbo pass-through so Desktop presets run smoothly without duplicate terminal prompts. Switch to terminal intercept anytime via Ctrl-K or the top-bar badge to approve, always-allow, or deny tools inline.</p>
           </article>
 
           <article class="feature-card">
-            <span class="feat-tag">OSC 52 + Memory</span>
+            <div class="feature-card-top">
+              <span class="badge badge-accent" data-i18n="feat.f6.tag">OSC 52 · Memory</span>
+              <span class="card-index" aria-hidden="true">06</span>
+            </div>
             <h3 data-i18n="feat.f6.title">SSH Clipboard Copy &amp; State Memory</h3>
             <p data-i18n="feat.f6.desc">Copy unwrapped messages or code blocks straight to your local clipboard over SSH via OSC 52, or press F3 for clean drag-select mode. Automatically inherits conversation models and remembers theme and panel layout in 0600 config.</p>
           </article>
@@ -375,22 +475,26 @@
       </div>
     </section>
 
-    <!-- Quick Start -->
-    <section class="section section-alt" id="quickstart">
+    <!-- Section II: Quick Start -->
+    <section class="section section-tinted" id="quickstart">
       <div class="wrap">
         <div class="section-head">
-          <span class="section-kicker">02 · QUICK START</span>
-          <h2 data-i18n="qs.heading">Zero dependencies. Running in seconds.</h2>
-          <p class="section-sub" data-i18n="qs.sub">Install directly on the host running Antigravity Desktop, then attach locally or over SSH with zero hardcoded IPs.</p>
+          <div class="section-title-group">
+            <span class="section-numeral" aria-hidden="true">II</span>
+            <div>
+              <h2 data-i18n="qs.heading">Quick Start</h2>
+              <p class="section-sub" data-i18n="qs.sub">Install directly on the host running Antigravity Desktop, then attach locally or over SSH with zero hardcoded IPs.</p>
+            </div>
+          </div>
         </div>
 
         <div class="qs-grid">
           <figure class="code-figure">
-            <figcaption id="cap-install" data-i18n="qs.step1">1. Install on your Antigravity Desktop host (Python 3.10+)</figcaption>
+            <figcaption id="cap-install" data-i18n="qs.step1">01 · Install on your Antigravity Desktop host (Python 3.10+)</figcaption>
             <div class="copyable">
               <span class="copy">
-                <button type="button" class="copy-button" command="--copy" commandfor="code-install" aria-label="Copy install commands">
-                  <svg class="icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <button type="button" class="copy-button" command="--copy" commandfor="code-install" aria-label="Copy install commands" data-i18n-aria="copy.installAria">
+                  <svg class="icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="9" y="9" width="13" height="13" rx="2" />
                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                   </svg>
@@ -408,11 +512,11 @@ ln -sf "$PWD/bin/agyd" ~/.local/bin/agyd
           </figure>
 
           <figure class="code-figure">
-            <figcaption id="cap-ssh" data-i18n="qs.step2">2. Launch locally or over SSH (recommended)</figcaption>
+            <figcaption id="cap-ssh" data-i18n="qs.step2">02 · Launch locally or over SSH (recommended)</figcaption>
             <div class="copyable">
               <span class="copy">
-                <button type="button" class="copy-button" command="--copy" commandfor="code-ssh" aria-label="Copy SSH launch commands">
-                  <svg class="icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <button type="button" class="copy-button" command="--copy" commandfor="code-ssh" aria-label="Copy SSH launch commands" data-i18n-aria="copy.sshAria">
+                  <svg class="icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="9" y="9" width="13" height="13" rx="2" />
                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                   </svg>
@@ -431,11 +535,11 @@ ssh -t &lt;desktop-host&gt; agyd</code></pre>
           </figure>
 
           <figure class="code-figure">
-            <figcaption id="cap-cli" data-i18n="qs.step3">3. Scriptable CLI &amp; optional remote Hub config</figcaption>
+            <figcaption id="cap-cli" data-i18n="qs.step3">03 · Scriptable CLI &amp; project registration</figcaption>
             <div class="copyable">
               <span class="copy">
-                <button type="button" class="copy-button" command="--copy" commandfor="code-cli" aria-label="Copy CLI commands">
-                  <svg class="icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <button type="button" class="copy-button" command="--copy" commandfor="code-cli" aria-label="Copy CLI commands" data-i18n-aria="copy.cliAria">
+                  <svg class="icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="9" y="9" width="13" height="13" rx="2" />
                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                   </svg>
@@ -456,13 +560,17 @@ agyd diff 1</code></pre>
       </div>
     </section>
 
-    <!-- Shortcuts Matrix (Responsive Table) -->
+    <!-- Section III: Keyboard & Mouse Matrix -->
     <section class="section" id="shortcuts">
       <div class="wrap">
         <div class="section-head">
-          <span class="section-kicker">03 · DUAL CONTROLS</span>
-          <h2 data-i18n="tbl.heading">Keyboard &amp; Mouse Control Matrix</h2>
-          <p class="section-sub" data-i18n="tbl.sub">Every control works with either mouse clicks or keyboard shortcuts — switch effortlessly based on your terminal setup.</p>
+          <div class="section-title-group">
+            <span class="section-numeral" aria-hidden="true">III</span>
+            <div>
+              <h2 data-i18n="tbl.heading">Keyboard &amp; Mouse Matrix</h2>
+              <p class="section-sub" data-i18n="tbl.sub">Every control works with either mouse clicks or keyboard shortcuts — switch effortlessly based on your terminal setup.</p>
+            </div>
+          </div>
         </div>
 
         <div tabindex="0" role="region" aria-labelledby="shortcuts-caption" class="table-wrapper">
@@ -479,7 +587,7 @@ agyd diff 1</code></pre>
               <tr>
                 <th scope="row" data-i18n="tbl.r1.f">Top Bar Popovers</th>
                 <td><code>Ctrl-K</code> · <code>Ctrl-O</code> · <code>/view</code> · <code>/copy</code> · <code>F1</code></td>
-                <td data-i18n="tbl.r1.m">Click <code>[Turbo▾]</code>, <code>[Model▾]</code>, <code>[View▾]</code>, <code>[Copy▾]</code>, <code>[Menu▾]</code></td>
+                <td data-i18n="tbl.r1.m">Click [Turbo▾], [Model▾], [View▾], [Copy▾], [Menu▾]</td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="tbl.r2.f">Project Folder Tree</th>
@@ -493,28 +601,28 @@ agyd diff 1</code></pre>
               </tr>
               <tr>
                 <th scope="row" data-i18n="tbl.r4.f">Running Queue &amp; Send Now</th>
-                <td><code>Enter</code> (queue) · <code>Ctrl-G</code> / <code>/sendnow</code> (inject)</td>
-                <td data-i18n="tbl.r4.m">Click <code>[⚡ Send Now]</code> or <code>[✕ Clear]</code> on live queue strip</td>
+                <td><code>Enter</code> · <code>Ctrl-G</code> / <code>/sendnow</code></td>
+                <td data-i18n="tbl.r4.m">Click [⚡ Send Now] or [✕ Clear] on live queue strip</td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="tbl.r5.f">TODO &amp; Thinking Traces</th>
                 <td><code>Ctrl-T</code> / <code>/todo</code> · <code>Ctrl-R</code> / <code>/thought</code></td>
-                <td data-i18n="tbl.r5.m">Click top TODO bar or any <code>▸ 💭 Thinking</code> header</td>
+                <td data-i18n="tbl.r5.m">Click top TODO bar or any ▸ 💭 Thinking header</td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="tbl.r6.f">Approvals &amp; Turbo Mode</th>
                 <td><code>Ctrl-K</code> / <code>/turbo</code> · <code>y</code> / <code>a</code> / <code>n</code> · <code>Ctrl-Y</code></td>
-                <td data-i18n="tbl.r6.m">Click <code>[✓ Allow]</code>, <code>[✓ Always]</code>, or <code>[✕ Deny]</code> on card</td>
+                <td data-i18n="tbl.r6.m">Click [✓ Allow], [✓ Always], or [✕ Deny] on card</td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="tbl.r7.f">SSH Copy &amp; Select Mode</th>
-                <td><code>/copy</code> · <code>F3</code> / <code>/select</code> (<code>Esc</code> exits)</td>
-                <td data-i18n="tbl.r7.m">Click <code>[Copy]</code> / <code>[Copy Code]</code> (OSC 52) or <code>Shift+Drag</code></td>
+                <td><code>/copy</code> · <code>F3</code> / <code>/select</code> (<code>Esc</code>)</td>
+                <td data-i18n="tbl.r7.m">Click [Copy] / [Copy Code] (OSC 52) or Shift+Drag</td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="tbl.r8.f">Artifacts, Diff &amp; Theme</th>
                 <td><code>Ctrl-A</code> · <code>Ctrl-D</code> · <code>/theme</code> · <code>Ctrl-Q</code></td>
-                <td data-i18n="tbl.r8.m">Click Lualine Git branch or theme pill; click <code>[Proceed]</code> on plans</td>
+                <td data-i18n="tbl.r8.m">Click Lualine Git branch or theme pill; click [Proceed] on plans</td>
               </tr>
             </tbody>
           </table>
@@ -522,42 +630,51 @@ agyd diff 1</code></pre>
       </div>
     </section>
 
-    <!-- Architecture -->
-    <section class="section section-alt" id="architecture">
+    <!-- Section IV: Architecture Ledger -->
+    <section class="section section-tinted" id="architecture">
       <div class="wrap">
         <div class="section-head">
-          <span class="section-kicker">04 · ARCHITECTURE</span>
-          <h2 data-i18n="arch.heading">Thin client. Single source of truth.</h2>
-          <p class="section-sub" data-i18n="arch.sub">agyd keeps zero duplicate databases. Conversations, transcripts, Git diffs, and hooks live exclusively on your Antigravity Desktop host.</p>
+          <div class="section-title-group">
+            <span class="section-numeral" aria-hidden="true">IV</span>
+            <div>
+              <h2 data-i18n="arch.heading">Architecture &amp; Bridge Contract</h2>
+              <p class="section-sub" data-i18n="arch.sub">Thin client, single source of truth. Conversations, transcripts, Git diffs, and hooks live exclusively on your Antigravity Desktop host.</p>
+            </div>
+          </div>
         </div>
 
-        <ol class="arch-flow">
-          <li class="arch-node">
-            <span class="arch-step">01</span>
+        <ol class="principles-grid">
+          <li class="principle-card">
+            <span class="principle-num" aria-hidden="true">01</span>
             <h3 data-i18n="arch.n1.t">Any Terminal / SSH Client</h3>
             <p data-i18n="arch.n1.d">macOS Terminal, iTerm2, Ghostty, WezTerm, Windows Terminal, WSL, or tmux — speaks SGR 1006 mouse &amp; OSC 52 copy.</p>
           </li>
-          <li class="arch-node">
-            <span class="arch-step">02</span>
+          <li class="principle-card">
+            <span class="principle-num" aria-hidden="true">02</span>
             <h3 data-i18n="arch.n2.t">agyd (Python 3.10+ Stdlib)</h3>
             <p data-i18n="arch.n2.d">Zero-dependency curses renderer, CJK width wrapper, multi-line buffer, and thread-safe REST + W3C SSE client.</p>
           </li>
-          <li class="arch-node">
-            <span class="arch-step">03</span>
+          <li class="principle-card">
+            <span class="principle-num" aria-hidden="true">03</span>
             <h3 data-i18n="arch.n3.t">AGY Desktop Hub (127.0.0.1:8780)</h3>
-            <p data-i18n="arch.n3.d">Exposes clean <code>/api/v1/agy/...</code> JSON &amp; SSE routes bridged straight into the running Antigravity Desktop Sidecar.</p>
+            <p data-i18n="arch.n3.d">Exposes clean /api/v1/agy/... JSON &amp; SSE routes bridged straight into the running Antigravity Desktop Sidecar.</p>
+          </li>
+          <li class="principle-card">
+            <span class="principle-num" aria-hidden="true">04</span>
+            <h3 data-i18n="arch.n4.t">Remembered Host-Local Config</h3>
+            <p data-i18n="arch.n4.d">Stores optional remote URL, model inheritance, theme, and panel collapse preferences in ~/.config/agyd/config.json (0600).</p>
           </li>
         </ol>
 
-        <div class="api-strip">
-          <h3 data-i18n="arch.apiTitle">Bridge API Surface</h3>
+        <div class="api-ledger">
+          <h3 data-i18n="arch.apiTitle">Bridge HTTP+SSE Endpoints</h3>
           <ul class="api-list" role="list">
-            <li><code>GET /api/v1/agy/status</code> <span data-i18n="arch.e1">Sidecar &amp; hooks health</span></li>
-            <li><code>GET /api/v1/agy/conversations</code> <span data-i18n="arch.e2">Threads, folders &amp; models</span></li>
-            <li><code>GET /api/v1/agy/conversations/{id}/events</code> <span data-i18n="arch.e3">W3C SSE live delta &amp; approvals</span></li>
-            <li><code>POST /api/v1/agy/conversations/{id}/send</code> <span data-i18n="arch.e4">Send, queue &amp; send-now inject</span></li>
-            <li><code>POST /api/v1/agy/projects</code> <span data-i18n="arch.e5">Register local folder as Project</span></li>
-            <li><code>GET /api/v1/agy/conversations/{id}/diff</code> <span data-i18n="arch.e6">Workspace Git diff &amp; artifacts</span></li>
+            <li><code>GET /api/v1/agy/status</code> <span data-i18n="arch.e1">Sidecar &amp; hooks connectivity health</span></li>
+            <li><code>GET /api/v1/agy/conversations</code> <span data-i18n="arch.e2">Conversations, project folders &amp; models</span></li>
+            <li><code>GET /api/v1/agy/conversations/{id}/events</code> <span data-i18n="arch.e3">W3C SSE live delta &amp; PreToolUse approvals</span></li>
+            <li><code>POST /api/v1/agy/conversations/{id}/send</code> <span data-i18n="arch.e4">Send, queue &amp; send-now prompt injection</span></li>
+            <li><code>POST /api/v1/agy/projects</code> <span data-i18n="arch.e5">Register any local folder as a Project</span></li>
+            <li><code>GET /api/v1/agy/conversations/{id}/diff</code> <span data-i18n="arch.e6">Colorized workspace Git diff &amp; artifacts</span></li>
           </ul>
         </div>
       </div>
@@ -565,20 +682,50 @@ agyd diff 1</code></pre>
   </main>
 
   <footer class="site-footer">
-    <div class="wrap footer-inner">
-      <div class="footer-meta">
-        <a class="footer-brand" href="https://keithxc.github.io/">KeithMo / keithxc</a>
-        <p class="footer-note" data-i18n="footer.note">MIT Open Source · Pure Python stdlib · Static GitHub Pages · Zero cookies or analytics.</p>
+    <div class="wrap footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top" aria-label="Back to top">
+          <span class="app-icon app-icon-sm">
+            <img src="assets/agyd-icon.svg" width="38" height="38" alt="" loading="lazy" />
+          </span>
+          <span class="brand-wordmark">
+            <span class="brand-name">agyd</span>
+            <span class="brand-handle">/ keithxc</span>
+          </span>
+        </a>
+        <p class="footer-bio" data-i18n="footer.bio">Zero-dependency Neovim-styled terminal TUI &amp; CLI for Antigravity Desktop.</p>
+        <p class="footer-note" data-i18n="footer.note">MIT Open Source · Pure Python stdlib · Zero cookies · Zero analytics.</p>
       </div>
-      <ul class="footer-links" role="list">
-        <li><a href="https://keithxc.github.io/" data-i18n="footer.home">All Software</a></li>
-        <li><a href="https://github.com/keithxc/agyd" rel="noopener noreferrer">GitHub</a></li>
-        <li><a href="https://github.com/keithxc/agyd/blob/main/LICENSE" rel="noopener noreferrer">MIT License</a></li>
-        <li><a href="https://github.com/keithxc/agyd/issues" rel="noopener noreferrer">Issues</a></li>
-      </ul>
+
+      <div class="footer-col">
+        <h2 class="footer-heading" data-i18n="footer.colProject">Project</h2>
+        <ul class="footer-links" role="list">
+          <li><a href="#preview" data-i18n="nav.preview">TUI Tour</a></li>
+          <li><a href="#quickstart" data-i18n="nav.quickstart">Quick Start</a></li>
+          <li><a href="#shortcuts" data-i18n="nav.shortcuts">Controls</a></li>
+          <li><a href="https://github.com/keithxc/agyd/blob/main/LICENSE" rel="noopener noreferrer" data-i18n="footer.license">MIT License</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-col">
+        <h2 class="footer-heading" data-i18n="footer.colElsewhere">Elsewhere</h2>
+        <ul class="footer-links" role="list">
+          <li><a href="/" data-i18n="footer.home">KeithMo Home</a></li>
+          <li><a href="https://github.com/keithxc/agyd" rel="noopener noreferrer">GitHub (keithxc/agyd)</a></li>
+          <li><a href="https://github.com/keithxc/agyd/issues" rel="noopener noreferrer" data-i18n="footer.issues">Issues</a></li>
+          <li><a href="https://x.com/HatarXx" rel="noopener noreferrer">X (@HatarXx)</a></li>
+        </ul>
+      </div>
     </div>
   </footer>
 
+  <script src="i18n/en.js"></script>
+  <script src="i18n/zh-TW.js"></script>
+  <script src="i18n/ja.js"></script>
+  <script src="i18n/ko.js"></script>
+  <script src="i18n/de.js"></script>
+  <script src="i18n/es.js"></script>
+  <script src="i18n.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
