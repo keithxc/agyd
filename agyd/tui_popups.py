@@ -267,6 +267,118 @@ def run_picker_modal(
             idx = (idx + 1) % len(options)
 
 
+def run_dropdown_popover(
+    stdscr: curses.window,
+    title: str,
+    options: list[tuple[str, str]],
+    *,
+    anchor_y: int = 1,
+    anchor_x: int | None = None,
+    selected_id: str | None = None,
+    drop_up: bool = False,
+    border_pair: int = P_BORDER_FOCUS,
+) -> str | None:
+    """Compact anchored dropdown menu rendered right under/above a clicked status bar pill.
+
+    Divider rows use option IDs starting with `'__sep__'` and are skipped during navigation/clicks.
+    """
+    if not options:
+        return None
+    selectable = [i for i, (oid, _) in enumerate(options) if not str(oid).startswith("__sep__")]
+    if not selectable:
+        return None
+    idx = selectable[0]
+    if selected_id is not None:
+        for i in selectable:
+            if options[i][0] == selected_id:
+                idx = i
+                break
+    scroll = 0
+    curses.curs_set(0)
+
+    def _move(cur: int, step: int) -> int:
+        pos = selectable.index(cur) if cur in selectable else 0
+        return selectable[(pos + step) % len(selectable)]
+
+    while True:
+        sh, sw = stdscr.getmaxyx()
+        max_lbl_w = max((display_width(lbl) for _, lbl in options), default=20)
+        mw = max(28, min(sw - 4, max(max_lbl_w + 8, display_width(title) + 12)))
+        mh = max(5, min(sh - 3, len(options) + 2))
+        if anchor_x is None:
+            mx = max(1, (sw - mw) // 2)
+        else:
+            mx = max(1, min(sw - mw - 1, anchor_x))
+        if drop_up:
+            my = max(1, anchor_y - mh)
+        else:
+            my = max(1, min(sh - mh - 1, anchor_y))
+
+        win = curses.newwin(mh, mw, my, mx)
+        win.keypad(True)
+        win.erase()
+        draw_rounded_box(win, title, "↑↓/点击选择 · Esc关闭", border_pair=border_pair)
+
+        vis_h = max(1, mh - 2)
+        if idx < scroll:
+            scroll = idx
+        elif idx >= scroll + vis_h:
+            scroll = idx - vis_h + 1
+        scroll = max(0, min(scroll, max(0, len(options) - vis_h)))
+
+        for row_i in range(vis_h):
+            item_i = scroll + row_i
+            if item_i >= len(options):
+                break
+            oid, label = options[item_i]
+            if str(oid).startswith("__sep__"):
+                sep_txt = label if label else "─" * max(4, mw - 4)
+                _safe_addstr(win, 1 + row_i, 2, truncate_width(sep_txt, mw - 4), curses.color_pair(P_MUTED))
+                continue
+            mark = "● " if oid == selected_id else "  "
+            line = f"{mark}{label}"
+            padded = truncate_width(line, mw - 4)
+            padded += " " * max(0, mw - 4 - display_width(padded))
+            attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if item_i == idx else curses.color_pair(P_NORMAL)
+            _safe_addstr(win, 1 + row_i, 2, padded, attr)
+        win.refresh()
+
+        try:
+            key = win.get_wch()
+        except curses.error:
+            continue
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
+        if key == curses.KEY_MOUSE:
+            try:
+                _, cx, cy, _, bstate = curses.getmouse()
+            except curses.error:
+                continue
+            if bstate & WHEEL_UP:
+                idx = _move(idx, -1)
+            elif bstate & WHEEL_DOWN:
+                idx = _move(idx, 1)
+            elif bstate & LEFT_CLICK:
+                rel_y = cy - my
+                rel_x = cx - mx
+                if _is_close_click(rel_y, rel_x, mh, mw):
+                    return None
+                if 1 <= rel_y < 1 + vis_h and 1 <= rel_x < mw - 1:
+                    clicked = scroll + (rel_y - 1)
+                    if 0 <= clicked < len(options) and not str(options[clicked][0]).startswith("__sep__"):
+                        return options[clicked][0]
+            continue
+        if key in ("\x1b", 27, "q", "\x03"):
+            return None
+        if key in ("\n", "\r", curses.KEY_ENTER, " "):
+            return options[idx][0]
+        if key in (curses.KEY_UP, "k"):
+            idx = _move(idx, -1)
+        elif key in (curses.KEY_DOWN, "j"):
+            idx = _move(idx, 1)
+
+
 def run_approval_modal(
     stdscr: curses.window,
     approval: dict[str, Any],

@@ -61,21 +61,21 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     _safe_addstr(stdscr, 0, 1, conn_dot, conn_attr)
 
     if app.approval_intercept:
-        perm_lbl, perm_pair = "🛡需审批", P_AMBER
+        perm_lbl, perm_pair = "🛡需审批▾", P_AMBER
     else:
-        perm_lbl, perm_pair = app.desktop_preset_short or "⚡Turbo", P_GREEN
-    thought_lbl = "思考:开" if app.show_thoughts else "思考"
+        perm_lbl, perm_pair = f"{app.desktop_preset_short or '⚡Turbo'}▾", P_GREEN
+    thought_lbl = "视图:开▾" if app.show_thoughts else "视图▾"
     # Ordered by priority: highest priority pills stay visible even on narrow terminals!
     all_pills = [
-        (perm_lbl, "toggle_approval_mode", perm_pair),
+        (perm_lbl, "perm_menu", perm_pair),
         ("+项目", "add_project", P_FOLDER),
-        ("+对话", "new_conv", P_CYAN),
-        ("Diff", "diff", P_ACCENT),
-        ("文档", "artifacts", P_ACCENT),
-        ("模型", "model", P_ACCENT),
-        (thought_lbl, "toggle_thoughts", P_PURPLE if app.show_thoughts else P_MUTED),
-        ("主题", "theme", P_PURPLE),
-        ("⌘", "open_palette", P_CYAN),
+        ("+对话▾", "new_conv", P_CYAN),
+        ("Diff▾", "diff", P_ACCENT),
+        ("文档▾", "artifacts", P_ACCENT),
+        ("模型▾", "model", P_ACCENT),
+        (thought_lbl, "view_menu", P_PURPLE if app.show_thoughts else P_MUTED),
+        ("主题▾", "theme", P_PURPLE),
+        ("⌘▾", "quick_menu", P_CYAN),
     ]
     visible_pills: list[tuple[str, str, int]] = []
     pills_w = 1
@@ -451,7 +451,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
 
     # ── 6) Multi-line Input Box ──
     border_pair = P_BORDER_FOCUS if app.focus == "input" else P_BORDER
-    model_tag = app.selected_model or str(app.detail.get("model_short") or "默认模型")
+    model_tag = app._format_model_label(app.selected_model) or str(app.detail.get("model_short") or "默认模型")
     line_cnt = len(app.input_buf.lines)
     ln_tag = f" · Ln {app.input_buf.row + 1}/{line_cnt}" if line_cnt > 1 else ""
     run_hint = " · 运行中: Enter排队 / ^G立即发送" if app.is_running else " · ^J/Shift+Enter换行"

@@ -12,6 +12,7 @@ import urllib.parse
 from typing import Any, Callable
 
 from .client import AgydAPIError, AgydClient
+from .config import save_config
 from .input_buf import MultiLineInput
 from .projects import (
     DESKTOP_PERMISSION_PRESETS,
@@ -31,11 +32,14 @@ from .tui_actions import (
     action_diff,
     action_filter_sidebar,
     action_new_conversation,
+    action_permission_menu,
     action_pick_model,
     action_pick_theme,
     action_question,
+    action_quick_menu,
     action_send_now,
     action_toggle_approval_mode,
+    action_view_menu,
     execute_command_or_send,
     resolve_pending_approval,
 )
@@ -56,12 +60,15 @@ class AgydTUI:
         self.models: list[dict[str, str]] = []
         self.conversations: list[dict[str, Any]] = []
         self.sidebar_rows: list[dict[str, Any]] = []
-        self.collapsed_groups: set[str] = {OTHER_GROUP_ID}
+        self.collapsed_groups: set[str] = (
+            set(client.config.collapsed_groups) if client.config.collapsed_groups is not None else {OTHER_GROUP_ID}
+        )
         self.sidebar_filter: str = ""
         self.active_id: str = ""
+        self.last_project_id: str = client.config.last_project_id
         self.sidebar_idx: int = 0
         self.sidebar_scroll: int = 0
-        self.include_archived = False
+        self.include_archived = bool(client.config.include_archived)
 
         self.detail: dict[str, Any] = {}
         self.messages: list[dict[str, Any]] = []
@@ -80,14 +87,16 @@ class AgydTUI:
         self.min_step = 0
         self.has_more = False
         self._loading_older = False
-        self.selected_model = client.config.default_model
+        self.remembered_model = client.config.default_model
+        self.selected_model = self.remembered_model
+        self.conv_model_overrides: dict[str, str] = {}
         self.theme_name = client.config.theme or detect_neovim_theme()
 
         self.focus = "input"  # "input" | "sidebar"
-        self.show_sidebar = True
-        self.show_thoughts = False
+        self.show_sidebar = bool(client.config.show_sidebar)
+        self.show_thoughts = bool(client.config.show_thoughts)
         self.expanded_thoughts: set[str] = set()
-        self.show_todo_expanded = False
+        self.show_todo_expanded = bool(client.config.show_todo_expanded)
         self.chat_scroll = 0
         self.chat_max_scroll = 0
         self.pin_bottom = True
@@ -110,6 +119,32 @@ class AgydTUI:
     def _is_loopback_hub(self) -> bool:
         host = urllib.parse.urlparse(self.client.config.base_url).hostname or ""
         return host in ("127.0.0.1", "localhost", "::1")
+
+    def _format_model_label(self, model_id: str) -> str:
+        mid = (model_id or "").strip()
+        if not mid:
+            return ""
+        for m in self.models:
+            if str(m.get("id") or "") == mid:
+                return str(m.get("label") or mid)
+        if mid == str(self.detail.get("model") or "") and self.detail.get("model_short"):
+            return str(self.detail["model_short"])
+        return mid
+
+    def _persist_ui_state(self) -> None:
+        try:
+            save_config(
+                last_conv_id=self.active_id or None,
+                last_project_id=self.last_project_id or None,
+                show_sidebar=self.show_sidebar,
+                show_thoughts=self.show_thoughts,
+                show_todo_expanded=self.show_todo_expanded,
+                include_archived=self.include_archived,
+                collapsed_groups=self.collapsed_groups,
+                config_path=self.client.config.config_path,
+            )
+        except Exception:
+            pass
 
     def run(self) -> int:
         try:
@@ -314,10 +349,12 @@ class AgydTUI:
 
                 target = wanted or self.active_id or self.initial_conv_id
                 if not target and self.conversations:
-                    # Prefer active pending-approval or running conversation on first launch!
+                    # Prefer pending approval -> last remembered conversation -> running -> newest
+                    saved_cid = self.client.config.last_conv_id
+                    saved_match = next((c for c in self.conversations if c.get("id") == saved_cid), None) if saved_cid else None
                     prio = next(
                         (c for c in self.conversations if int(c.get("pending_approval_count") or 0) > 0),
-                        next((c for c in self.conversations if c.get("is_running")), self.conversations[0]),
+                        saved_match or next((c for c in self.conversations if c.get("is_running")), self.conversations[0]),
                     )
                     target = str(prio["id"])
                 self._rebuild_sidebar(keep_conv_id=target if wanted else "")
@@ -334,6 +371,17 @@ class AgydTUI:
                 self.steps = list(det.get("steps") or [])
                 self.artifacts = list(det.get("artifacts") or [])
                 self.models = list(det.get("models") or self.models)
+                # Inherit this conversation's own Desktop model unless explicitly overridden in this session.
+                cid = str(det.get("id") or "")
+                conv_model = str(det.get("model") or "").strip()
+                if cid in self.conv_model_overrides:
+                    self.selected_model = self.conv_model_overrides[cid]
+                elif conv_model:
+                    self.selected_model = conv_model
+                else:
+                    self.selected_model = self.remembered_model
+                if cid and cid != self.client.config.last_conv_id:
+                    self._persist_ui_state()
                 prev_apr = self.pending_approvals[0]["id"] if self.pending_approvals else ""
                 self.pending_approvals = list(det.get("pending_approvals") or [])
                 if self.pending_approvals and self.pending_approvals[0]["id"] != prev_apr:
@@ -574,12 +622,24 @@ class AgydTUI:
             return
 
         # Check registered hit zones (last registered wins for overlapping zones)
+        sh, _ = stdscr.getmaxyx()
         for zy, zx1, zx2, action, payload in reversed(self.hit_zones):
             if my == zy and zx1 <= mx <= zx2:
-                self._dispatch_hit(stdscr, action, payload, mx, my)
+                drop_up = zy >= max(4, sh - 8)
+                anchor = (zy if drop_up else zy + 1, zx1, drop_up)
+                self._dispatch_hit(stdscr, action, payload, mx, my, anchor=anchor)
                 return
 
-    def _dispatch_hit(self, stdscr: curses.window, action: str, payload: Any, mx: int, my: int) -> None:
+    def _dispatch_hit(
+        self,
+        stdscr: curses.window,
+        action: str,
+        payload: Any,
+        mx: int,
+        my: int,
+        *,
+        anchor: tuple[int, int, bool] | None = None,
+    ) -> None:
         if action == "select_conv":
             row_i, cid = payload
             self.sidebar_idx = row_i
@@ -594,12 +654,13 @@ class AgydTUI:
             else:
                 self.collapsed_groups.add(gid)
             self._rebuild_sidebar()
+            self._persist_ui_state()
         elif action == "new_conv_in_project":
             action_new_conversation(self, stdscr, preselected_project_id=str(payload or ""))
         elif action == "add_project":
             action_add_project(self, stdscr)
         elif action == "new_conv":
-            action_new_conversation(self, stdscr)
+            action_new_conversation(self, stdscr, anchor=anchor)
         elif action == "refresh_list":
             self._async_fetch_list()
             self._set_toast("已刷新桌面项目与会话列表", 2.0)
@@ -607,23 +668,29 @@ class AgydTUI:
             self.sidebar_filter = ""
             self._rebuild_sidebar()
         elif action == "diff":
-            action_diff(self, stdscr)
+            action_diff(self, stdscr, anchor=anchor)
         elif action == "artifacts":
-            action_artifacts(app=self, stdscr=stdscr)
+            action_artifacts(self, stdscr, anchor=anchor)
         elif action == "model":
-            action_pick_model(self, stdscr)
+            action_pick_model(self, stdscr, anchor=anchor)
         elif action == "theme":
-            action_pick_theme(self, stdscr)
+            action_pick_theme(self, stdscr, anchor=anchor)
+        elif action == "perm_menu":
+            action_permission_menu(self, stdscr, anchor=anchor)
+        elif action == "view_menu":
+            action_view_menu(self, stdscr, anchor=anchor)
+        elif action == "quick_menu":
+            action_quick_menu(self, stdscr, anchor=anchor)
         elif action == "toggle_approval_mode":
             action_toggle_approval_mode(self)
         elif action == "toggle_thoughts":
             self.show_thoughts = not self.show_thoughts
+            self._persist_ui_state()
             self._set_toast("已展开全部思考过程" if self.show_thoughts else "已折叠思考过程", 2.0)
         elif action == "toggle_thought_item":
             mkey = str(payload or "")
             if mkey:
                 if self.show_thoughts:
-                    # Drop out of global-all mode so clicking collapses this item cleanly
                     self.show_thoughts = False
                     self.expanded_thoughts.discard(mkey)
                 elif mkey in self.expanded_thoughts:
@@ -632,14 +699,14 @@ class AgydTUI:
                     self.expanded_thoughts.add(mkey)
         elif action == "toggle_todo":
             self.show_todo_expanded = not self.show_todo_expanded
+            self._persist_ui_state()
         elif action == "toggle_archived":
             self.include_archived = not self.include_archived
+            self._persist_ui_state()
             self._set_toast("已显示归档对话" if self.include_archived else "已隐藏归档对话", 2.0)
             self._async_fetch_list()
         elif action == "open_palette":
-            chosen = run_picker_modal(stdscr, "快捷命令面板（支持鼠标点击或键盘选择）", SLASH_OPTIONS)
-            if chosen:
-                execute_command_or_send(self, stdscr, chosen)
+            action_quick_menu(self, stdscr, anchor=anchor)
         elif action == "open_question":
             action_question(self, stdscr)
         elif action == "load_older":
@@ -743,6 +810,7 @@ class AgydTUI:
             self.show_sidebar = not self.show_sidebar
             if not self.show_sidebar:
                 self.focus = "input"
+            self._persist_ui_state()
             return
         if key == "\x0e":  # Ctrl-N new conversation
             action_new_conversation(self, stdscr)
@@ -764,9 +832,11 @@ class AgydTUI:
             return
         if key == "\x14":  # Ctrl-T Toggle expanded TODO checklist card
             self.show_todo_expanded = not self.show_todo_expanded
+            self._persist_ui_state()
             return
         if key == "\x12":  # Ctrl-R Toggle global thought process & tool details
             self.show_thoughts = not self.show_thoughts
+            self._persist_ui_state()
             self._set_toast("已展开全部思考过程" if self.show_thoughts else "已折叠思考过程", 2.0)
             return
         if key == "\x0b":  # Ctrl-K Toggle Turbo pass-through vs Terminal manual approval
@@ -816,6 +886,7 @@ class AgydTUI:
             return
         if key == "A":
             self.include_archived = not self.include_archived
+            self._persist_ui_state()
             self._set_toast("已显示归档对话" if self.include_archived else "已隐藏归档对话")
             self._async_fetch_list()
             return
@@ -839,6 +910,7 @@ class AgydTUI:
             if item["kind"] == "group" and not item["collapsed"]:
                 self.collapsed_groups.add(gid)
                 self._rebuild_sidebar()
+                self._persist_ui_state()
             elif item["kind"] == "conv":
                 # Jump to parent group header
                 for idx in range(self.sidebar_idx - 1, -1, -1):
@@ -849,6 +921,7 @@ class AgydTUI:
             if item["kind"] == "group":
                 self.collapsed_groups.discard(item["group_id"])
                 self._rebuild_sidebar()
+                self._persist_ui_state()
             else:
                 self.focus = "input"
         elif key in ("\r", "\n", curses.KEY_ENTER, " "):
@@ -859,6 +932,7 @@ class AgydTUI:
                 else:
                     self.collapsed_groups.add(gid)
                 self._rebuild_sidebar()
+                self._persist_ui_state()
             else:
                 cid = str(item["conv"]["id"])
                 self._async_open_conv(cid)

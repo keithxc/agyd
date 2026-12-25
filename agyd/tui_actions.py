@@ -1,4 +1,4 @@
-"""Slash command dispatch and interactive modal action handlers for AgydTUI."""
+"""Slash command dispatch, anchored status-bar dropdown popovers & modal action handlers for AgydTUI."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from .tui_popups import (
     run_approval_modal,
     run_artifact_modal,
     run_diff_modal,
+    run_dropdown_popover,
     run_folder_project_modal,
     run_picker_modal,
     run_prompt_modal,
@@ -31,8 +32,10 @@ SLASH_OPTIONS: list[tuple[str, str]] = [
     ("/new", "/new · 在桌面 AGY 新建对话 (^N)"),
     ("/diff", "/diff · 查看工作区 Git Diff (^D)"),
     ("/artifacts", "/artifacts · 浏览计划与文档 (^A)"),
-    ("/model", "/model · 切换推理模型 (^O)"),
+    ("/model", "/model · 切换并记忆推理模型 (^O)"),
     ("/theme", "/theme · 切换 Neovim 配色主题"),
+    ("/turbo", "/turbo · 切换免确认(遵循桌面Turbo) / 终端手动审批 (^K)"),
+    ("/approval-mode", "/approval-mode · 切换免确认(遵循桌面Turbo) / 终端手动审批 (^K)"),
     ("/approve", "/approve · 处理待确认操作 (^Y)"),
     ("/ask", "/ask · 打开 AGY 选择题弹窗"),
     ("/thought", "/thought · 全局展开/折叠思考过程与工具详情 (^R)"),
@@ -40,14 +43,36 @@ SLASH_OPTIONS: list[tuple[str, str]] = [
     ("/more", "/more · 加载更早的历史消息"),
     ("/find", "/find · 筛选左侧会话与项目"),
     ("/archived", "/archived · 显示/隐藏已归档对话"),
-    ("/turbo", "/turbo · 切换免确认(遵循桌面Turbo) / 终端手动审批 (^K)"),
-    ("/approval-mode", "/approval-mode · 切换免确认(遵循桌面Turbo) / 终端手动审批 (^K)"),
     ("/rename", "/rename · 重命名当前对话"),
     ("/pin", "/pin · 置顶/取消置顶"),
     ("/archive", "/archive · 归档当前对话"),
     ("/delete", "/delete · 永久删除当前对话"),
     ("/q", "/q · 退出 agyd (^Q)"),
 ]
+
+
+def _pick_from_menu(
+    stdscr: curses.window,
+    title: str,
+    options: list[tuple[str, str]],
+    *,
+    selected_id: str | None = None,
+    anchor: tuple[int, int, bool] | None = None,
+) -> str | None:
+    """Show a sleek anchored dropdown when triggered from a bar pill, or centered modal otherwise."""
+    if anchor is not None:
+        ay, ax, drop_up = anchor
+        return run_dropdown_popover(
+            stdscr,
+            title,
+            options,
+            anchor_y=ay,
+            anchor_x=ax,
+            selected_id=selected_id,
+            drop_up=drop_up,
+        )
+    filtered = [(oid, lbl) for oid, lbl in options if not str(oid).startswith("__sep__")]
+    return run_picker_modal(stdscr, title, filtered, selected_id=selected_id)
 
 
 def resolve_pending_approval(
@@ -89,7 +114,7 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
     stripped = text.strip()
     low = stripped.lower()
 
-    # Intercept quick approval inputs (y/a/n or /y /a /n) whenever an approval is pending!
+    # Intercept quick approval inputs (y/a/n or /y /a /n) whenever an approval is pending
     if app.pending_approvals and low in ("y", "/y", "yes"):
         resolve_pending_approval(app, "allow")
         return
@@ -105,6 +130,7 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
     elif low == "/ls":
         app.show_sidebar = True
         app.focus = "sidebar"
+        app._persist_ui_state()
         app._async_fetch_list()
     elif low == "/new":
         action_new_conversation(app, stdscr)
@@ -133,9 +159,11 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
         action_send_now(app)
     elif low == "/thought":
         app.show_thoughts = not app.show_thoughts
+        app._persist_ui_state()
         app._set_toast("已展开全部思考过程与工具详情" if app.show_thoughts else "已折叠思考过程（仍可点击单条展开）")
     elif low == "/todo":
         app.show_todo_expanded = not app.show_todo_expanded
+        app._persist_ui_state()
         app._set_toast("已展开 TODO 清单" if app.show_todo_expanded else "已收起 TODO 清单")
     elif low == "/more":
         app._async_load_older()
@@ -143,6 +171,7 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
         action_filter_sidebar(app, stdscr)
     elif low == "/archived":
         app.include_archived = not app.include_archived
+        app._persist_ui_state()
         app._set_toast("已显示归档对话" if app.include_archived else "已隐藏归档对话")
         app._async_fetch_list()
     elif low in ("/approval-mode", "/turbo"):
@@ -159,7 +188,7 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
             try:
                 app.client.update_conversation(app.active_id, title=new_t)
                 app._set_toast("已重命名")
-                app._async_open_conv(app.active_id)
+                app._async_open_conv(app.active_id, restart_sse=False)
                 app._async_fetch_list()
             except AgydAPIError as exc:
                 app._set_toast(str(exc))
@@ -220,26 +249,118 @@ def action_send_now(app: Any) -> None:
     app._set_toast("当前没有可立即发送的草稿或排队消息")
 
 
-def action_toggle_approval_mode(app: Any) -> None:
-    """Toggle between default Turbo pass-through (no terminal interception) and terminal manual approval."""
-    nxt = not bool(app.approval_intercept)
-    app.approval_intercept = nxt
+def _apply_approval_intercept(app: Any, enabled: bool) -> None:
+    app.approval_intercept = bool(enabled)
     try:
-        save_config(approval_intercept=nxt)
+        save_config(approval_intercept=app.approval_intercept, config_path=app.client.config.config_path)
     except Exception:
         pass
     if app.active_id:
         try:
-            app.client.set_approval_mode(app.active_id, nxt)
-            app.mobile_approval_enabled = nxt
+            app.client.set_approval_mode(app.active_id, app.approval_intercept)
+            app.mobile_approval_enabled = app.approval_intercept
             app._start_sse(app.active_id, app.max_step)
         except AgydAPIError as exc:
             app._set_toast(str(exc))
             return
-    if nxt:
-        app._set_toast("🛡 已开启终端手动审批（敏感工具执行前在 agyd 弹窗确认）", 3.5)
+    if app.approval_intercept:
+        app._set_toast("🛡 已开启终端手动审批（工具执行前在 agyd 弹窗确认）", 3.5)
     else:
         app._set_toast(f"⚡ 已切回免确认模式（遵循桌面预设：{app.desktop_preset_short}）", 3.5)
+
+
+def action_toggle_approval_mode(app: Any) -> None:
+    """Direct keyboard toggle (`Ctrl-K` / `/turbo`) between Turbo pass-through and terminal manual approval."""
+    _apply_approval_intercept(app, not bool(app.approval_intercept))
+
+
+def action_permission_menu(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    anchor: tuple[int, int, bool] | None = None,
+) -> None:
+    """Anchored top-bar dropdown for switching Turbo pass-through vs Terminal manual approval."""
+    cur_id = "manual" if app.approval_intercept else "turbo"
+    opts: list[tuple[str, str]] = [
+        ("turbo", f"⚡ 免确认模式（跟随桌面 {app.desktop_preset_short}）"),
+        ("manual", "🛡 终端手动审批（敏感工具执行前在 agyd 确认）"),
+        ("__sep__1", "─────────────────────────────"),
+        ("__sep__2", f"ℹ 桌面全局预设：{app.desktop_preset_short}（可在桌面设置切换）"),
+    ]
+    if app.pending_approvals:
+        opts.insert(0, ("open_pending", f"⚠ 立即处理待确认审批 ({len(app.pending_approvals)})"))
+    chosen = _pick_from_menu(stdscr, "权限与审批模式 (^K)", opts, selected_id=cur_id, anchor=anchor)
+    if chosen == "turbo":
+        _apply_approval_intercept(app, False)
+    elif chosen == "manual":
+        _apply_approval_intercept(app, True)
+    elif chosen == "open_pending":
+        action_approval(app, stdscr)
+
+
+def action_view_menu(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    anchor: tuple[int, int, bool] | None = None,
+) -> None:
+    """Anchored top-bar dropdown for display toggles (Thoughts, TODO card, Sidebar, Archived)."""
+    opts: list[tuple[str, str]] = [
+        ("thoughts", f"{'✓' if app.show_thoughts else '○'} 展开全部思考过程与工具 (^R)"),
+        ("todo", f"{'✓' if app.show_todo_expanded else '○'} 展开顶部 TODO 任务卡片 (^T)"),
+        ("sidebar", f"{'✓' if app.show_sidebar else '○'} 显示左侧项目栏 (^B)"),
+        ("archived", f"{'✓' if app.include_archived else '○'} 显示已归档对话 (A)"),
+        ("__sep__1", "─────────────────────────"),
+        ("refresh", "↻ 立即刷新会话与项目列表"),
+    ]
+    chosen = _pick_from_menu(stdscr, "视图与显示选项", opts, anchor=anchor)
+    if chosen == "thoughts":
+        app.show_thoughts = not app.show_thoughts
+        app._persist_ui_state()
+        app._set_toast("已展开全部思考过程" if app.show_thoughts else "已折叠思考过程", 2.0)
+    elif chosen == "todo":
+        app.show_todo_expanded = not app.show_todo_expanded
+        app._persist_ui_state()
+    elif chosen == "sidebar":
+        app.show_sidebar = not app.show_sidebar
+        if not app.show_sidebar:
+            app.focus = "input"
+        app._persist_ui_state()
+    elif chosen == "archived":
+        app.include_archived = not app.include_archived
+        app._persist_ui_state()
+        app._async_fetch_list()
+    elif chosen == "refresh":
+        app._async_fetch_list()
+        app._set_toast("已刷新桌面项目与会话列表", 2.0)
+
+
+def action_quick_menu(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    anchor: tuple[int, int, bool] | None = None,
+) -> None:
+    """Anchored dropdown for quick session actions + full slash palette."""
+    opts: list[tuple[str, str]] = [
+        ("/find", "🔍 筛选左侧项目与会话 (/)"),
+        ("/rename", "✎ 重命名当前对话"),
+        ("/pin", f"{'★ 取消置顶' if app.detail.get('pinned') else '★ 置顶当前对话'}"),
+        ("/more", "↑ 加载更早历史消息"),
+        ("/archive", "📦 归档当前对话"),
+        ("/delete", "🗑 永久删除当前对话"),
+        ("__sep__1", "─────────────────────"),
+        ("__palette__", "⌘ 打开全部快捷命令面板… (F1)"),
+        ("/q", "✕ 退出 agyd (^Q)"),
+    ]
+    chosen = _pick_from_menu(stdscr, "会话与快捷操作", opts, anchor=anchor)
+    if chosen == "__palette__":
+        picked = run_picker_modal(stdscr, "快捷命令面板（鼠标点击或键盘选择）", SLASH_OPTIONS)
+        if picked:
+            execute_command_or_send(app, stdscr, picked)
+    elif chosen:
+        execute_command_or_send(app, stdscr, chosen)
 
 
 def action_approval(app: Any, stdscr: curses.window) -> None:
@@ -276,17 +397,22 @@ def action_question(app: Any, stdscr: curses.window) -> None:
         app._async_send(ans, immediate=app.is_running)
 
 
-def action_artifacts(app: Any, stdscr: curses.window) -> None:
+def action_artifacts(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    anchor: tuple[int, int, bool] | None = None,
+) -> None:
     if not app.artifacts:
         app._set_toast("当前对话暂无计划书或 Artifact 文档")
         return
     art = app.pending_feedback_artifact or app.artifacts[-1]
-    if len(app.artifacts) > 1 and not app.pending_feedback_artifact:
+    if len(app.artifacts) > 1 or (anchor is not None and len(app.artifacts) >= 1):
         opts = [
-            (str(a["path"]), f"{a.get('filename', '')}" + (" [待批准]" if a.get("request_feedback") else ""))
+            (str(a["path"]), f"📄 {a.get('filename', '')}" + (" [待批准]" if a.get("request_feedback") else ""))
             for a in app.artifacts
         ]
-        picked = run_picker_modal(stdscr, "选择计划或文档", opts)
+        picked = _pick_from_menu(stdscr, "计划书与文档 (^A)", opts, selected_id=str(art.get("path") or ""), anchor=anchor)
         if not picked:
             return
         art = next((a for a in app.artifacts if a.get("path") == picked), art)
@@ -308,42 +434,101 @@ def action_artifacts(app: Any, stdscr: curses.window) -> None:
         app.focus = "input"
 
 
-def action_diff(app: Any, stdscr: curses.window) -> None:
+def action_diff(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    anchor: tuple[int, int, bool] | None = None,
+) -> None:
     if not app.active_id:
         return
+    scope = ""
+    if anchor is not None:
+        opts = [
+            ("", "自动选择（优先未提交改动）"),
+            ("working", "仅工作区未提交改动 (working)"),
+            ("last_commit", "最近一次 Commit 改动 (last_commit)"),
+        ]
+        picked = _pick_from_menu(stdscr, "查看 Git Diff (^D)", opts, selected_id="", anchor=anchor)
+        if picked is None:
+            return
+        scope = picked
     try:
-        diff = app.client.get_diff(app.active_id)
+        diff = app.client.get_diff(app.active_id, scope=scope)
         run_diff_modal(stdscr, diff)
     except AgydAPIError as exc:
         app._set_toast(str(exc))
 
 
-def action_pick_model(app: Any, stdscr: curses.window) -> None:
+def action_pick_model(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    anchor: tuple[int, int, bool] | None = None,
+) -> None:
+    """Pick model from anchored dropdown & persist remembered default (while supporting Desktop inheritance)."""
     models = app.models
     if not models:
         try:
             models = app.client.models()
             app.models = models
         except AgydAPIError:
-            models = [{"id": "", "label": "默认模型"}]
-    opts = [(str(m.get("id") or ""), str(m.get("label") or m.get("id") or "默认模型")) for m in models]
-    chosen = run_picker_modal(stdscr, "选择推理模型", opts, selected_id=app.selected_model)
-    if chosen is not None:
+            models = []
+    conv_model = str(app.detail.get("model") or "")
+    conv_short = str(app.detail.get("model_short") or conv_model or "系统默认")
+    opts: list[tuple[str, str]] = [
+        ("__inherit__", f"继承对话/桌面默认 ({conv_short})"),
+        ("__sep__1", "─────────────────────────"),
+    ]
+    for m in models:
+        mid = str(m.get("id") or "")
+        mlbl = str(m.get("label") or mid or "默认模型")
+        if mid:
+            opts.append((mid, mlbl))
+
+    cur_sel = app.selected_model if app.selected_model else "__inherit__"
+    chosen = _pick_from_menu(stdscr, "推理模型（自动记忆 ^O）", opts, selected_id=cur_sel, anchor=anchor)
+    if chosen is None:
+        return
+    if chosen == "__inherit__":
+        if app.active_id:
+            app.conv_model_overrides.pop(app.active_id, None)
+        app.remembered_model = ""
+        app.selected_model = conv_model
+        try:
+            save_config(default_model="", config_path=app.client.config.config_path)
+        except Exception:
+            pass
+        app._set_toast(f"已切回继承模式：{conv_short}", 2.5)
+    else:
         app.selected_model = chosen
-        app._set_toast(f"已切换模型：{chosen or '默认模型'}")
+        app.remembered_model = chosen
+        if app.active_id:
+            app.conv_model_overrides[app.active_id] = chosen
+        try:
+            save_config(default_model=chosen, config_path=app.client.config.config_path)
+        except Exception:
+            pass
+        lbl = next((str(m.get("label") or chosen) for m in models if m.get("id") == chosen), chosen)
+        app._set_toast(f"✓ 已切换并记忆模型：{lbl}", 3.0)
 
 
-def action_pick_theme(app: Any, stdscr: curses.window) -> None:
+def action_pick_theme(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    anchor: tuple[int, int, bool] | None = None,
+) -> None:
     opts = [(k, pal.label) for k, pal in THEMES.items()]
-    chosen = run_picker_modal(stdscr, "切换 Neovim 配色主题", opts, selected_id=app.theme_name)
+    chosen = _pick_from_menu(stdscr, "Neovim 配色主题", opts, selected_id=app.theme_name, anchor=anchor)
     if chosen:
         pal = apply_theme(chosen)
         app.theme_name = pal.name
         try:
-            save_config(theme=pal.name)
+            save_config(theme=pal.name, config_path=app.client.config.config_path)
         except Exception:
             pass
-        app._set_toast(f"已切换主题：{pal.label}", 2.5)
+        app._set_toast(f"✓ 已切换并记忆主题：{pal.label}", 2.5)
 
 
 def action_filter_sidebar(app: Any, stdscr: curses.window) -> None:
@@ -374,12 +559,13 @@ def action_add_project(app: Any, stdscr: curses.window) -> None:
         created = bool(out.get("created"))
         if pid:
             app.collapsed_groups.discard(pid)
+            app.last_project_id = pid
+            app._persist_ui_state()
         app._set_toast(
             f"✓ 已添加 Project：{pname}" if created else f"Project 已存在：{pname}",
             3.5,
         )
         app._async_fetch_list()
-        # Offer immediate first conversation in the newly added project
         if pid:
             prompt = run_prompt_modal(
                 stdscr,
@@ -387,7 +573,8 @@ def action_add_project(app: Any, stdscr: curses.window) -> None:
                 "直接输入首条任务指令，或按 Esc 仅保留项目：",
             )
             if prompt:
-                cres = app.client.create_conversation(prompt, project_id=pid, model=app.selected_model)
+                use_model = app.remembered_model or app.selected_model
+                cres = app.client.create_conversation(prompt, project_id=pid, model=use_model)
                 cid = str(cres.get("conversation_id") or "")
                 app._set_toast(f"已在 {pname} 中创建对话")
                 app._async_fetch_list(select_id=cid)
@@ -395,19 +582,30 @@ def action_add_project(app: Any, stdscr: curses.window) -> None:
         app._set_toast(f"添加项目失败: {exc}", 4.5)
 
 
-def action_new_conversation(app: Any, stdscr: curses.window, *, preselected_project_id: str | None = None) -> None:
+def action_new_conversation(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    preselected_project_id: str | None = None,
+    anchor: tuple[int, int, bool] | None = None,
+) -> None:
     proj_id = preselected_project_id
     if proj_id is None:
-        default_pid = str(app.detail.get("project_id") or "")
+        default_pid = str(app.detail.get("project_id") or app.last_project_id or "")
         user_projs = [p for p in app.projects if not p.get("is_system")]
         sys_projs = [p for p in app.projects if p.get("is_system")]
-        p_opts: list[tuple[str, str]] = [("", "默认项目"), ("__add_new__", "+ 添加新文件夹为 Project…")]
+        p_opts: list[tuple[str, str]] = [
+            ("__add_new__", "+ 添加新文件夹为 Project…"),
+            ("__sep__1", "─────────────────────────"),
+            ("", "默认项目"),
+        ]
         for p in user_projs:
-            ws = f"  ({p['workspace_path']})" if p.get("workspace_path") else ""
-            p_opts.append((str(p["id"]), f"◈ {p['name']}{ws}"))
-        for p in sys_projs:
-            p_opts.append((str(p["id"]), f"◌ {p['name']}"))
-        picked = run_picker_modal(stdscr, "新建桌面对话 · 选择项目", p_opts, selected_id=default_pid)
+            p_opts.append((str(p["id"]), f"◈ {p['name']}"))
+        if sys_projs:
+            p_opts.append(("__sep__2", "─── 其他 / 系统 ───"))
+            for p in sys_projs:
+                p_opts.append((str(p["id"]), f"◌ {p['name']}"))
+        picked = _pick_from_menu(stdscr, "新建桌面对话 · 选择项目 (^N)", p_opts, selected_id=default_pid, anchor=anchor)
         if picked is None:
             return
         if picked == "__add_new__":
@@ -415,15 +613,20 @@ def action_new_conversation(app: Any, stdscr: curses.window, *, preselected_proj
             return
         proj_id = picked
 
+    if proj_id:
+        app.last_project_id = proj_id
+        app._persist_ui_state()
     proj_name = next((str(p.get("name") or "") for p in app.projects if p.get("id") == proj_id), "默认项目")
     prompt = run_prompt_modal(stdscr, f"新建桌面对话 · {proj_name}", "输入要让桌面 AGY 执行的任务指令：")
     if not prompt:
         return
     try:
-        res = app.client.create_conversation(prompt, project_id=proj_id, model=app.selected_model)
+        use_model = app.remembered_model or app.selected_model
+        res = app.client.create_conversation(prompt, project_id=proj_id, model=use_model)
         cid = str(res.get("conversation_id") or "")
         if proj_id:
             app.collapsed_groups.discard(proj_id)
+            app._persist_ui_state()
         app._set_toast(f"已在 {proj_name} 创建对话")
         app._async_fetch_list(select_id=cid)
     except AgydAPIError as exc:

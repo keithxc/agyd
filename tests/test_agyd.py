@@ -331,6 +331,63 @@ def test_desktop_permission_preset_reader(tmp_path: Path) -> None:
     assert read_desktop_permission_preset(cfg) == "AGENT_PERMISSION_PRESET_AUTO"
 
 
+def test_ui_state_memory_and_conversation_model_inheritance(tmp_path: Path) -> None:
+    from agyd.tui import AgydTUI
+
+    cfg_path = tmp_path / "agyd.json"
+    saved = save_config(
+        default_model="gemini-4-neon-xhigh",
+        theme="catppuccin",
+        approval_intercept=False,
+        last_conv_id="conv-prev",
+        last_project_id="proj-agyd",
+        show_thoughts=True,
+        show_todo_expanded=True,
+        collapsed_groups=["__other__", "proj-old"],
+        config_path=cfg_path,
+    )
+    assert saved.default_model == "gemini-4-neon-xhigh"
+    assert saved.last_conv_id == "conv-prev"
+    assert saved.last_project_id == "proj-agyd"
+    assert saved.show_thoughts is True and saved.show_todo_expanded is True
+    assert set(saved.collapsed_groups or ()) == {"__other__", "proj-old"}
+
+    class DummyClient:
+        config = saved
+
+    app = AgydTUI(DummyClient())  # type: ignore[arg-type]
+    assert app.remembered_model == "gemini-4-neon-xhigh"
+    assert app.theme_name == "catppuccin"
+    assert app.show_thoughts is True and app.show_todo_expanded is True
+    assert "proj-old" in app.collapsed_groups
+
+    # Opening an existing conversation with its own Desktop model inherits THAT conversation's model
+    app.active_id = "conv-carbon"
+    app.events.put(
+        (
+            "detail_ok",
+            (
+                {
+                    "id": "conv-carbon",
+                    "title": "Carbon Task",
+                    "model": "gemini-4-carbon-high",
+                    "model_short": "Gemini Carbon High",
+                    "messages": [],
+                },
+                False,
+            ),
+        )
+    )
+    app._drain_events()
+    assert app.selected_model == "gemini-4-carbon-high"
+
+    # Opening a conversation with no model falls back to remembered_model
+    app.active_id = "conv-empty"
+    app.events.put(("detail_ok", ({"id": "conv-empty", "title": "New", "model": "", "messages": []}, False)))
+    app._drain_events()
+    assert app.selected_model == "gemini-4-neon-xhigh"
+
+
 def test_live_tools_role_renders_in_chat_lines() -> None:
     msgs = [
         {
