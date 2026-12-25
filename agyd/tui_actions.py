@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import AgydAPIError
+from .clipboard import copy_to_clipboard
 from .config import save_config
 from .theme import THEMES, apply_theme
 from .tui_popups import (
@@ -39,6 +40,8 @@ SLASH_OPTIONS: list[tuple[str, str]] = [
     ("/approve", "/approve · 处理待确认操作 (^Y)"),
     ("/ask", "/ask · 打开 AGY 选择题弹窗"),
     ("/thought", "/thought · 全局展开/折叠思考过程与工具详情 (^R)"),
+    ("/copy", "/copy · 复制回复 / 代码块 / 整段对话到剪贴板"),
+    ("/select", "/select · 切换自由鼠标拖选复制模式 (F3)"),
     ("/todo", "/todo · 展开/收起顶部 TODO 任务清单 (^T)"),
     ("/more", "/more · 加载更早的历史消息"),
     ("/find", "/find · 筛选左侧会话与项目"),
@@ -165,6 +168,10 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
         app.show_todo_expanded = not app.show_todo_expanded
         app._persist_ui_state()
         app._set_toast("已展开 TODO 清单" if app.show_todo_expanded else "已收起 TODO 清单")
+    elif low == "/copy":
+        action_copy_menu(app, stdscr)
+    elif low == "/select":
+        app._toggle_select_mode()
     elif low == "/more":
         app._async_load_older()
     elif low == "/find":
@@ -299,18 +306,77 @@ def action_permission_menu(
         action_approval(app, stdscr)
 
 
+def action_copy_text(app: Any, label: str, text: str) -> None:
+    clean = (text or "").strip()
+    if not clean:
+        app._set_toast(f"没有可复制的{label}")
+        return
+    ok, via = copy_to_clipboard(clean)
+    if ok:
+        app._set_toast(f"✓ 已复制{label}到剪贴板 ({len(clean)} 字符 · {via})", 3.5)
+    else:
+        app._set_toast(f"复制失败（可按 F3 或 Shift+拖选直接复制）", 4.0)
+
+
+def action_copy_menu(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    anchor: tuple[int, int, bool] | None = None,
+) -> None:
+    """Anchored dropdown for one-click copying (last reply, last code block, full chat, or F3 drag-select)."""
+    opts: list[tuple[str, str]] = [
+        ("last_agy", "📋 复制最后一条 AGY 回复"),
+        ("last_code", "📋 复制最后一段代码块"),
+        ("last_user", "📋 复制我最后一条消息"),
+        ("all_chat", "📋 复制当前已加载对话全文"),
+        ("__sep__1", "─────────────────────────"),
+        ("select_mode", "🖱 进入自由鼠标拖选模式 (F3 · 无需按 Shift)"),
+        ("__sep__2", "ℹ 提示：普通模式下按住 Shift+拖选 也可随时选中"),
+    ]
+    chosen = _pick_from_menu(stdscr, "复制与选中文本", opts, anchor=anchor)
+    if chosen == "select_mode":
+        app._toggle_select_mode(True)
+    elif chosen == "last_agy":
+        last = next((str(m.get("text") or "") for m in reversed(app.messages) if m.get("role") == "assistant" and str(m.get("text") or "").strip()), "")
+        action_copy_text(app, "最后一条 AGY 回复", last)
+    elif chosen == "last_user":
+        last = next((str(m.get("text") or "") for m in reversed(app.messages) if m.get("role") == "user" and str(m.get("text") or "").strip()), "")
+        action_copy_text(app, "最后一条我的消息", last)
+    elif chosen == "last_code":
+        code_txt = ""
+        for m in reversed(app.messages):
+            for blk in reversed(m.get("blocks") or []):
+                if blk.get("kind") == "code" and str(blk.get("text") or "").strip():
+                    code_txt = str(blk.get("text"))
+                    break
+            if code_txt:
+                break
+        action_copy_text(app, "最后一段代码块", code_txt)
+    elif chosen == "all_chat":
+        parts = []
+        for m in app.messages:
+            role = m.get("role")
+            txt = str(m.get("text") or "").strip()
+            if role in ("user", "assistant") and txt:
+                who = "你" if role == "user" else "AGY"
+                parts.append(f"## {who}\n\n{txt}")
+        action_copy_text(app, "对话全文", "\n\n".join(parts))
+
+
 def action_view_menu(
     app: Any,
     stdscr: curses.window,
     *,
     anchor: tuple[int, int, bool] | None = None,
 ) -> None:
-    """Anchored top-bar dropdown for display toggles (Thoughts, TODO card, Sidebar, Archived)."""
+    """Anchored top-bar dropdown for display toggles (Thoughts, TODO card, Sidebar, Archived, Select Mode)."""
     opts: list[tuple[str, str]] = [
         ("thoughts", f"{'✓' if app.show_thoughts else '○'} 展开全部思考过程与工具 (^R)"),
         ("todo", f"{'✓' if app.show_todo_expanded else '○'} 展开顶部 TODO 任务卡片 (^T)"),
         ("sidebar", f"{'✓' if app.show_sidebar else '○'} 显示左侧项目栏 (^B)"),
         ("archived", f"{'✓' if app.include_archived else '○'} 显示已归档对话 (A)"),
+        ("select_mode", f"{'✓' if app.select_mode else '○'} 自由鼠标拖选复制模式 (F3)"),
         ("__sep__1", "─────────────────────────"),
         ("refresh", "↻ 立即刷新会话与项目列表"),
     ]
@@ -331,6 +397,8 @@ def action_view_menu(
         app.include_archived = not app.include_archived
         app._persist_ui_state()
         app._async_fetch_list()
+    elif chosen == "select_mode":
+        app._toggle_select_mode()
     elif chosen == "refresh":
         app._async_fetch_list()
         app._set_toast("已刷新桌面项目与会话列表", 2.0)

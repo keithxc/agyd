@@ -60,23 +60,31 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     _safe_addstr(stdscr, 0, 0, " " * w, curses.color_pair(P_STATUS_MID))
     _safe_addstr(stdscr, 0, 1, conn_dot, conn_attr)
 
-    if app.approval_intercept:
-        perm_lbl, perm_pair = "🛡需审批▾", P_AMBER
+    if app.select_mode:
+        perm_lbl, perm_pair = "拖选模式(F3退出)", P_AMBER
+        all_pills = [
+            (perm_lbl, "toggle_select_mode", perm_pair),
+            ("复制▾", "copy_menu", P_GREEN),
+        ]
     else:
-        perm_lbl, perm_pair = f"{app.desktop_preset_short or '⚡Turbo'}▾", P_GREEN
-    thought_lbl = "视图:开▾" if app.show_thoughts else "视图▾"
-    # Ordered by priority: highest priority pills stay visible even on narrow terminals!
-    all_pills = [
-        (perm_lbl, "perm_menu", perm_pair),
-        ("+项目", "add_project", P_FOLDER),
-        ("+对话▾", "new_conv", P_CYAN),
-        ("Diff▾", "diff", P_ACCENT),
-        ("文档▾", "artifacts", P_ACCENT),
-        ("模型▾", "model", P_ACCENT),
-        (thought_lbl, "view_menu", P_PURPLE if app.show_thoughts else P_MUTED),
-        ("主题▾", "theme", P_PURPLE),
-        ("⌘▾", "quick_menu", P_CYAN),
-    ]
+        if app.approval_intercept:
+            perm_lbl, perm_pair = "🛡需审批▾", P_AMBER
+        else:
+            perm_lbl, perm_pair = f"{app.desktop_preset_short or '⚡Turbo'}▾", P_GREEN
+        thought_lbl = "视图:开▾" if app.show_thoughts else "视图▾"
+        # Ordered by priority: highest priority pills stay visible even on narrow terminals!
+        all_pills = [
+            (perm_lbl, "perm_menu", perm_pair),
+            ("复制▾", "copy_menu", P_GREEN),
+            ("+项目", "add_project", P_FOLDER),
+            ("+对话▾", "new_conv", P_CYAN),
+            ("Diff▾", "diff", P_ACCENT),
+            ("文档▾", "artifacts", P_ACCENT),
+            ("模型▾", "model", P_ACCENT),
+            (thought_lbl, "view_menu", P_PURPLE if app.show_thoughts else P_MUTED),
+            ("主题▾", "theme", P_PURPLE),
+            ("⌘▾", "quick_menu", P_CYAN),
+        ]
     visible_pills: list[tuple[str, str, int]] = []
     pills_w = 1
     max_pills_budget = max(0, w - 22)
@@ -120,7 +128,9 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     body_top = 1
     body_bot = max(body_top + 3, h - dock_h)
 
-    sidebar_w = 32 if (app.show_sidebar and w >= 88) else (26 if (app.show_sidebar and w >= 70) else 0)
+    # Hide left sidebar automatically during Select Mode so mouse drag-selection stays 100% clean!
+    effective_sidebar = app.show_sidebar and not app.select_mode
+    sidebar_w = 32 if (effective_sidebar and w >= 88) else (26 if (effective_sidebar and w >= 70) else 0)
     chat_x = sidebar_w + (1 if sidebar_w else 0)
     chat_w = max(20, w - chat_x)
     app.layout_info = {
@@ -307,8 +317,9 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             chat_top += 1
 
     # ── 4) Chat Viewport ──
+    app.copy_targets = {}
     lines: list[tuple[str, str]] = []
-    if app.has_more:
+    if app.has_more and not app.select_mode:
         lines.append(("load_more", "  [↑ 点击此处或输入 /more 加载更早历史消息]"))
     lines.extend(
         render_chat_lines(
@@ -316,6 +327,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             chat_w,
             show_thoughts=app.show_thoughts,
             expanded_thoughts=app.expanded_thoughts,
+            copy_targets=None if app.select_mode else app.copy_targets,
         )
     )
     if app.is_running:
@@ -360,6 +372,11 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             attr = curses.color_pair(P_PURPLE) | curses.A_BOLD
             _safe_addstr(stdscr, ry, chat_x, txt, attr)
             _add_hit(app, ry, chat_x, w - 1, "toggle_thought_item", mkey)
+        elif tag.startswith(("copy_agy:", "copy_user:", "copy_code:")):
+            kind_p, ckey = tag.split(":", 1)
+            base_tag = "agy_hdr" if kind_p == "copy_agy" else ("user_hdr" if kind_p == "copy_user" else "code_bar")
+            _safe_addstr(stdscr, ry, chat_x, txt, tag_attrs.get(base_tag, curses.color_pair(P_NORMAL)))
+            _add_hit(app, ry, chat_x, w - 1, "copy_target", ckey)
         else:
             _safe_addstr(stdscr, ry, chat_x, txt, tag_attrs.get(tag, curses.color_pair(P_NORMAL)))
             if tag == "load_more":
@@ -501,7 +518,9 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     # ── 7) Lualine-style Global Statusline (row h - 1) ──
     bar_y = h - 1
     _safe_addstr(stdscr, bar_y, 0, " " * (w - 1), curses.color_pair(P_STATUS_MID))
-    if has_approval:
+    if app.select_mode:
+        mode_lbl, mode_pair = " SELECT ", P_MODE_APPROVAL
+    elif has_approval:
         mode_lbl, mode_pair = " APPROVAL ", P_MODE_APPROVAL
     elif app.focus == "sidebar":
         mode_lbl, mode_pair = " SIDEBAR ", P_MODE_SIDEBAR
@@ -535,11 +554,12 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
 
     now = time.monotonic()
     has_toast = bool(app.toast and now < app.toast_until)
-    mid_msg = (
-        f" {app.toast}"
-        if has_toast
-        else " ^K切Turbo/审批 · ^T任务 · ^R思考 · ^P添项目 · ^N新对话 · ^J换行 · ^G立即发 · F1命令"
-    )
+    if app.select_mode:
+        mid_msg = " 自由拖选模式：直接鼠标拖选并复制（PgUp/PgDn翻页 · 按 F3 或 Esc 恢复点击模式）"
+    elif has_toast:
+        mid_msg = f" {app.toast}"
+    else:
+        mid_msg = " F3自由拖选 · Shift+拖选也可直接选 · 点[复制]一键复制 · ^K切Turbo · F1命令"
     mid_max = max(0, w - x_pos - right_w - 2)
     if mid_max > 4:
         _safe_addstr(

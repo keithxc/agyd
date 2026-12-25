@@ -88,13 +88,21 @@ def format_question_answers(
     return "\n".join(lines)
 
 
-def _render_blocks(blocks: list[dict[str, Any]], fallback_text: str, width: int) -> list[tuple[str, str]]:
+def _render_blocks(
+    blocks: list[dict[str, Any]],
+    fallback_text: str,
+    width: int,
+    *,
+    copy_targets: dict[str, tuple[str, str]] | None = None,
+    msg_prefix: str = "",
+) -> list[tuple[str, str]]:
     lines: list[tuple[str, str]] = []
     if not blocks:
         for wl in wrap_cjk(fallback_text, width):
             lines.append(("body", wl))
         return lines
 
+    code_idx = 0
     for blk in blocks:
         kind = str(blk.get("kind") or "paragraph")
         text = str(blk.get("text") or "")
@@ -117,8 +125,18 @@ def _render_blocks(blocks: list[dict[str, Any]], fallback_text: str, width: int)
                     pad = bullet if j == 0 else (" " * len(bullet))
                     lines.append(("body", pad + wl))
         elif kind == "code":
+            code_idx += 1
             lang = str(blk.get("lang") or "code")
-            lines.append(("code_bar", f"╭─ {lang} " + "─" * max(2, min(40, width - len(lang) - 5))))
+            ckey = f"{msg_prefix}:code:{code_idx}"
+            if copy_targets is not None and text.strip():
+                copy_targets[ckey] = (f"代码块 ({lang})", text)
+                copy_lbl = " [复制代码]"
+                bar_tag = f"copy_code:{ckey}"
+            else:
+                copy_lbl = ""
+                bar_tag = "code_bar"
+            dash_n = max(2, min(32, width - len(lang) - display_width(copy_lbl) - 6))
+            lines.append((bar_tag, f"╭─ {lang} " + "─" * dash_n + copy_lbl))
             for cl in text.splitlines()[:120]:
                 for wl in wrap_cjk(cl, max(8, width - 3)):
                     lines.append(("code", "│ " + wl))
@@ -139,6 +157,7 @@ def render_chat_lines(
     *,
     show_thoughts: bool = False,
     expanded_thoughts: set[str] | None = None,
+    copy_targets: dict[str, tuple[str, str]] | None = None,
 ) -> list[tuple[str, str]]:
     """Convert AGY transcript messages into styled `(tag, line)` rows for the TUI viewport."""
     out: list[tuple[str, str]] = []
@@ -215,9 +234,15 @@ def render_chat_lines(
 
         tlabel = str(msg.get("time_label") or "")
         if role == "user":
+            u_text = str(msg.get("text") or "")
+            ukey = f"user:{step_id}:{idx_m}"
             hdr = f"▸ 你  {tlabel}".strip()
-            out.append(("user_hdr", hdr))
-            for wl in wrap_cjk(str(msg.get("text") or ""), max(10, inner_w - 2)):
+            if copy_targets is not None and u_text.strip():
+                copy_targets[ukey] = ("我的消息", u_text)
+                out.append((f"copy_user:{ukey}", f"{hdr}  [复制]"))
+            else:
+                out.append(("user_hdr", hdr))
+            for wl in wrap_cjk(u_text, max(10, inner_w - 2)):
                 out.append(("user_body", "  " + wl))
             out.append(("body", ""))
             continue
@@ -239,7 +264,14 @@ def render_chat_lines(
             hdr_bits.append(f"[{model_lbl}]")
         if tlabel:
             hdr_bits.append(tlabel)
-        out.append(("agy_hdr", " ".join(hdr_bits)))
+        text = str(msg.get("text") or "")
+        blocks = msg.get("blocks") or []
+        akey = f"agy:{step_id}:{idx_m}"
+        if copy_targets is not None and text.strip():
+            copy_targets[akey] = ("AGY 回复", text)
+            out.append((f"copy_agy:{akey}", " ".join(hdr_bits) + "  [复制]"))
+        else:
+            out.append(("agy_hdr", " ".join(hdr_bits)))
 
         tool_cnt = int(msg.get("tool_count") or 0)
         tools = msg.get("tools") or []
@@ -256,10 +288,10 @@ def render_chat_lines(
                 live=False,
             )
 
-        text = str(msg.get("text") or "")
-        blocks = msg.get("blocks") or []
         if text or blocks:
-            for tag, ln in _render_blocks(blocks, text, max(12, inner_w - 2)):
+            for tag, ln in _render_blocks(
+                blocks, text, max(12, inner_w - 2), copy_targets=copy_targets, msg_prefix=akey
+            ):
                 out.append((tag, "  " + ln))
 
         for art in msg.get("artifacts") or []:

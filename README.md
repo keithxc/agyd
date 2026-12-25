@@ -34,6 +34,10 @@ agyd
 ## TUI Shortcuts, Mouse & Slash Commands
 
 - **Full Dual Keyboard + Mouse**: every panel, top bar pill, Lualine badge, sidebar row, approval card, queue strip, and modal dialog (including `[✓ 确认]` / `[✕ 取消]` / `[✕]` corner close) works with both mouse click/wheel and keyboard shortcuts
+- **Copy & Text Selection (SSH-friendly)**:
+  - Click `[复制]` on any message header or `[复制代码]` on any code block (or top bar `[复制▾]` / `/copy`) to copy clean, unwrapped text straight to your local clipboard over SSH via **OSC 52** (+ local `pbcopy`)
+  - Press **`F3`** (or `/select`) to enter **Select Mode** (releases mouse capture & hides sidebar so normal mouse drag selects clean chat text; press `F3` or `Esc` to resume)
+  - In normal mode, holding **`Shift` + mouse drag** also selects natively in Windows Terminal / iTerm2 / macOS Terminal
 - **Turbo Default & Permission Mode (`Ctrl-K` / `/turbo` / click `[⚡Turbo]`)**: defaults to pass-through (honoring your Desktop `Turbo` / `Auto` / `Review` preset with zero extra terminal popups); toggle `[🛡需审批]` anytime to intercept sensitive tools in `agyd`
 - **Multi-line input**: `Ctrl-J`, `Shift+Enter`, `Alt+Enter`, trailing `\` + `Enter`, or multi-line bracketed paste insert newlines cleanly; `↑`/`↓` navigate lines or recall sent history
 - **Mid-run Queue & Send Now**: while AGY is running, `Enter` queues the follow-up message; click `[⚡ 立即发送]` or press `Ctrl-G` / `Ctrl+Enter` / `/sendnow` to inject immediately into the running turn

@@ -29,6 +29,8 @@ from .tui_actions import (
     action_approval,
     action_approval_deny_with_reason,
     action_artifacts,
+    action_copy_menu,
+    action_copy_text,
     action_diff,
     action_filter_sidebar,
     action_new_conversation,
@@ -48,6 +50,7 @@ from .tui_render import render_tui
 
 _BRACKETED_PASTE_ON = "\x1b[?2004h"
 _BRACKETED_PASTE_OFF = "\x1b[?2004l"
+_MOUSE_OFF_SEQ = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
 
 
 class AgydTUI:
@@ -97,6 +100,8 @@ class AgydTUI:
         self.show_thoughts = bool(client.config.show_thoughts)
         self.expanded_thoughts: set[str] = set()
         self.show_todo_expanded = bool(client.config.show_todo_expanded)
+        self.select_mode = False
+        self.copy_targets: dict[str, tuple[str, str]] = {}
         self.chat_scroll = 0
         self.chat_max_scroll = 0
         self.pin_bottom = True
@@ -160,6 +165,25 @@ class AgydTUI:
     def _set_toast(self, msg: str, seconds: float = 3.0) -> None:
         self.toast = msg
         self.toast_until = time.monotonic() + seconds
+
+    def _toggle_select_mode(self, enable: bool | None = None) -> None:
+        """Toggle native terminal mouse drag-selection by releasing/restoring curses mouse tracking."""
+        target = (not self.select_mode) if enable is None else bool(enable)
+        self.select_mode = target
+        try:
+            if target:
+                curses.mousemask(0)
+                sys.stdout.write(_MOUSE_OFF_SEQ)
+                sys.stdout.flush()
+                self.focus = "input"
+                self._set_toast("🖱 已进入自由拖选模式：直接鼠标拖选复制，按 F3 或 Esc 恢复点击模式", 5.0)
+            else:
+                curses.mousemask(curses.ALL_MOUSE_EVENTS)
+                if hasattr(curses, "mouseinterval"):
+                    curses.mouseinterval(0)
+                self._set_toast("已恢复鼠标点击交互模式（按住 Shift+拖选 也可随时选中）", 3.0)
+        except Exception:
+            pass
 
     def _stop_sse(self) -> None:
         with self._sse_lock:
@@ -517,7 +541,7 @@ class AgydTUI:
                 self._handle_key(stdscr, key)
         finally:
             try:
-                sys.stdout.write(_BRACKETED_PASTE_OFF)
+                sys.stdout.write(_BRACKETED_PASTE_OFF + _MOUSE_OFF_SEQ)
                 sys.stdout.flush()
             except Exception:
                 pass
@@ -679,6 +703,15 @@ class AgydTUI:
             action_permission_menu(self, stdscr, anchor=anchor)
         elif action == "view_menu":
             action_view_menu(self, stdscr, anchor=anchor)
+        elif action == "copy_menu":
+            action_copy_menu(self, stdscr, anchor=anchor)
+        elif action == "copy_target":
+            ckey = str(payload or "")
+            item = self.copy_targets.get(ckey)
+            if item:
+                action_copy_text(self, item[0], item[1])
+        elif action == "toggle_select_mode":
+            self._toggle_select_mode()
         elif action == "quick_menu":
             action_quick_menu(self, stdscr, anchor=anchor)
         elif action == "toggle_approval_mode":
@@ -794,7 +827,9 @@ class AgydTUI:
                 self.input_buf.insert_text(ev[6:])
                 return
             if ev == "ESC":
-                if self.focus == "sidebar":
+                if self.select_mode:
+                    self._toggle_select_mode(False)
+                elif self.focus == "sidebar":
                     if self.sidebar_filter:
                         self.sidebar_filter = ""
                         self._rebuild_sidebar()
@@ -846,6 +881,9 @@ class AgydTUI:
             chosen = run_picker_modal(stdscr, "快捷命令面板（支持鼠标点击或键盘选择）", SLASH_OPTIONS)
             if chosen:
                 execute_command_or_send(self, stdscr, chosen)
+            return
+        if key == curses.KEY_F3:  # F3 Toggle native drag-select mode (releases mouse tracking)
+            self._toggle_select_mode()
             return
         if key in ("\x19", curses.KEY_F2):  # Ctrl-Y / F2 Approval or Question modal
             if self.pending_approvals:

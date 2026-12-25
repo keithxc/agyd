@@ -388,6 +388,39 @@ def test_ui_state_memory_and_conversation_model_inheritance(tmp_path: Path) -> N
     assert app.selected_model == "gemini-4-neon-xhigh"
 
 
+def test_osc52_clipboard_and_copy_targets() -> None:
+    import base64
+
+    from agyd.clipboard import build_osc52_sequence
+
+    seq = build_osc52_sequence("你好 agyd")
+    assert seq.startswith("\x1b]52;c;") and seq.endswith("\x07")
+    decoded = base64.b64decode(seq[len("\x1b]52;c;") : -1]).decode("utf-8")
+    assert decoded == "你好 agyd"
+
+    tmux_seq = build_osc52_sequence("hi", in_tmux=True)
+    assert tmux_seq.startswith("\x1bPtmux;\x1b\x1b]52;c;") and tmux_seq.endswith("\x1b\\")
+
+    targets: dict[str, tuple[str, str]] = {}
+    lines = render_chat_lines(
+        [
+            {"role": "user", "step_index": 1, "text": "写一段代码"},
+            {
+                "role": "assistant",
+                "step_index": 2,
+                "text": "如下：\n```py\nprint('ok')\n```",
+                "blocks": [{"kind": "code", "lang": "py", "text": "print('ok')"}],
+            },
+        ],
+        width=70,
+        copy_targets=targets,
+    )
+    tags = [t for t, _ in lines]
+    assert any(t.startswith("copy_agy:") for t in tags)
+    assert any(t.startswith("copy_code:") for t in tags)
+    assert any(raw == "print('ok')" for _, raw in targets.values())
+
+
 def test_live_tools_role_renders_in_chat_lines() -> None:
     msgs = [
         {
