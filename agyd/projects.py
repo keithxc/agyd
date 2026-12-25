@@ -211,10 +211,12 @@ def create_local_project(
     }
 
 
-def _conv_sort_key(c: dict[str, Any]) -> tuple[int, int, str]:
+def _conv_sort_key(c: dict[str, Any], done_ids: set[str] | None = None) -> tuple[int, int, int, str]:
+    cid = str(c.get("id") or "")
     return (
         1 if int(c.get("pending_approval_count") or 0) > 0 else 0,
         1 if c.get("is_running") else 0,
+        1 if (done_ids and cid in done_ids) else 0,
         str(c.get("updated_at") or ""),
     )
 
@@ -226,9 +228,11 @@ def build_sidebar_rows(
     *,
     filter_text: str = "",
     active_conv_id: str = "",
+    done_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build Antigravity Desktop-aligned sidebar tree: Pinned -> Workspace Folders -> Other/Automations."""
     q = (filter_text or "").strip().lower()
+    done_set = done_ids or set()
     proj_by_id: dict[str, dict[str, Any]] = {str(p.get("id") or ""): p for p in projects if p.get("id")}
 
     def _matches_conv(c: dict[str, Any]) -> bool:
@@ -265,7 +269,7 @@ def build_sidebar_rows(
 
     # 1) Pinned section (mirrors Antigravity Desktop top pinned items)
     if pinned_convs:
-        pinned_convs.sort(key=_conv_sort_key, reverse=True)
+        pinned_convs.sort(key=lambda c: _conv_sort_key(c, done_set), reverse=True)
         collapsed = (PINNED_GROUP_ID in collapsed_groups) and not q
         rows.append(
             {
@@ -281,6 +285,7 @@ def build_sidebar_rows(
                 "can_new": False,
                 "pending_count": sum(int(c.get("pending_approval_count") or 0) for c in pinned_convs),
                 "running_count": sum(1 for c in pinned_convs if c.get("is_running")),
+                "done_count": sum(1 for c in pinned_convs if str(c.get("id") or "") in done_set),
             }
         )
         if not collapsed:
@@ -294,15 +299,16 @@ def build_sidebar_rows(
             ws_lbl = str(clist[0].get("workspace_label") or pid[:8])
             user_projects.append({"id": pid, "name": ws_lbl, "workspace_path": "", "is_git": False, "is_system": False})
 
-    def _proj_rank(p: dict[str, Any]) -> tuple[int, int, int, str, str]:
+    def _proj_rank(p: dict[str, Any]) -> tuple[int, int, int, int, str, str]:
         pid = str(p["id"])
         clist = folder_convs.get(pid) or []
         has_pending = 1 if any(int(c.get("pending_approval_count") or 0) > 0 for c in clist) else 0
         has_running = 1 if any(c.get("is_running") for c in clist) else 0
+        has_done = 1 if any(str(c.get("id") or "") in done_set for c in clist) else 0
         has_items = 1 if clist else 0
         latest = max((str(c.get("updated_at") or "") for c in clist), default="")
         # Negate name order via secondary sort below; handle active vs empty cleanly.
-        return (has_pending, has_running, has_items, latest, "")
+        return (has_pending, has_running, has_done, has_items, latest, "")
 
     active_projs = [p for p in user_projects if folder_convs.get(str(p["id"]))]
     empty_projs = [p for p in user_projects if not folder_convs.get(str(p["id"]))]
@@ -315,7 +321,7 @@ def build_sidebar_rows(
         clist = folder_convs.get(pid) or []
         if q and not clist and q not in pname.lower() and q not in str(p.get("workspace_path") or "").lower():
             continue
-        clist.sort(key=_conv_sort_key, reverse=True)
+        clist.sort(key=lambda c: _conv_sort_key(c, done_set), reverse=True)
         collapsed = (pid in collapsed_groups) and not q
         rows.append(
             {
@@ -331,6 +337,7 @@ def build_sidebar_rows(
                 "can_new": True,
                 "pending_count": sum(int(c.get("pending_approval_count") or 0) for c in clist),
                 "running_count": sum(1 for c in clist if c.get("is_running")),
+                "done_count": sum(1 for c in clist if str(c.get("id") or "") in done_set),
             }
         )
         if not collapsed:
@@ -339,7 +346,7 @@ def build_sidebar_rows(
 
     # 3) Other / System / Automations (Outside of Project, CLI Project, daily-* automations)
     if other_convs:
-        other_convs.sort(key=_conv_sort_key, reverse=True)
+        other_convs.sort(key=lambda c: _conv_sort_key(c, done_set), reverse=True)
         has_active = any(str(c.get("id") or "") == active_conv_id for c in other_convs)
         collapsed = (OTHER_GROUP_ID in collapsed_groups) and not q and not has_active
         rows.append(
@@ -356,6 +363,7 @@ def build_sidebar_rows(
                 "can_new": True,
                 "pending_count": sum(int(c.get("pending_approval_count") or 0) for c in other_convs),
                 "running_count": sum(1 for c in other_convs if c.get("is_running")),
+                "done_count": sum(1 for c in other_convs if str(c.get("id") or "") in done_set),
             }
         )
         if not collapsed:

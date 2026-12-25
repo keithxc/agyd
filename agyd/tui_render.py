@@ -73,7 +73,10 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             perm_lbl, perm_pair = f"{app.desktop_preset_short or 'Turbo'}▾", P_GREEN
         thought_lbl = "视图:开▾" if app.show_thoughts else "视图▾"
         # Pure ASCII/CJK labels with exact cell width — zero emoji width drift across Windows Terminal/WSL/macOS!
-        all_pills = [
+        all_pills = []
+        if getattr(app, "unread_done_ids", None):
+            all_pills.append((f"✓ 完成×{len(app.unread_done_ids)}", "jump_next_done", P_CYAN))
+        all_pills.extend([
             (perm_lbl, "perm_menu", perm_pair),
             ("复制▾", "copy_menu", P_GREEN),
             ("+项目", "add_project", P_FOLDER),
@@ -84,7 +87,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             (thought_lbl, "view_menu", P_PURPLE if app.show_thoughts else P_MUTED),
             ("主题▾", "theme", P_PURPLE),
             ("菜单▾", "quick_menu", P_CYAN),
-        ]
+        ])
     visible_pills: list[tuple[str, str, int]] = []
     pills_w = 1
     max_pills_budget = max(0, w - 22)
@@ -215,6 +218,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                 badge = f"({cnt})" if cnt else ""
                 if item.get("pending_count"):
                     badge = f"!{item['pending_count']} {badge}".strip()
+                elif item.get("done_count"):
+                    badge = f"✓{item['done_count']} {badge}".strip()
                 elif item.get("running_count"):
                     badge = f"●{item['running_count']} {badge}".strip()
                 can_new = bool(item.get("can_new"))
@@ -228,6 +233,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                     attr = curses.color_pair(P_SEL_ROW) | curses.A_BOLD
                 elif item.get("pending_count"):
                     attr = curses.color_pair(P_AMBER) | curses.A_BOLD
+                elif item.get("done_count"):
+                    attr = curses.color_pair(P_CYAN) | curses.A_BOLD
                 else:
                     attr = curses.color_pair(P_FOLDER) | curses.A_BOLD
                 _safe_addstr(stdscr, row_y, 0, line_txt + (" " * pad_len), attr)
@@ -242,9 +249,11 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                 conv = item["conv"]
                 cid = str(conv.get("id") or "")
                 apr = int(conv.get("pending_approval_count") or 0)
-                prefix = "!" if apr > 0 else ("●" if conv.get("is_running") else ("★" if conv.get("pinned") else "·"))
+                is_unread_done = cid in getattr(app, "unread_done_ids", set())
+                prefix = "!" if apr > 0 else ("●" if conv.get("is_running") else ("✓" if is_unread_done else ("★" if conv.get("pinned") else "·")))
                 ws_tag = f"[{conv.get('workspace_label')}] " if (item.get("group_id") == "__pinned__" and conv.get("workspace_label")) else ""
-                raw_lbl = f"   {prefix} {ws_tag}{conv.get('title') or cid[:8]}"
+                done_suffix = " [完成]" if is_unread_done else ""
+                raw_lbl = f"   {prefix} {ws_tag}{conv.get('title') or cid[:8]}{done_suffix}"
                 line_txt = truncate_width(raw_lbl, sidebar_w - 1)
                 padded = line_txt + " " * max(0, sidebar_w - 1 - display_width(line_txt))
                 is_cur = cid == app.active_id
@@ -255,6 +264,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                     attr = curses.color_pair(P_ACTIVE_ROW) | curses.A_BOLD
                 elif apr > 0:
                     attr = curses.color_pair(P_AMBER) | curses.A_BOLD
+                elif is_unread_done:
+                    attr = curses.color_pair(P_CYAN) | curses.A_BOLD
                 elif conv.get("is_running"):
                     attr = curses.color_pair(P_GREEN)
                 else:
@@ -330,8 +341,24 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             copy_targets=None if app.select_mode else app.copy_targets,
         )
     )
+    now = time.monotonic()
+    comp = getattr(app, "completed_info", None)
+    has_completed_cur = bool(comp and comp.get("conv_id") == app.active_id and not app.is_running)
     if app.is_running:
-        lines.append(("running", f"  ◌ AGY 正在{('调用 ' + app.active_tool) if app.active_tool else '思考'}…"))
+        run_sec = max(0.0, now - float(getattr(app, "run_started_at", 0.0) or now)) if getattr(app, "run_started_at", 0.0) > 0 else 0.0
+        dur_s = f" ({int(run_sec)}s)" if run_sec >= 1.0 else ""
+        lines.append(("running", f"  ◌ AGY 正在{('调用 ' + app.active_tool) if app.active_tool else '思考'}…{dur_s}"))
+    elif has_completed_cur:
+        dur_s = str(comp.get("elapsed_str") or "")
+        clk_s = str(comp.get("clock") or "")
+        meta_parts = [p for p in (f"耗时 {dur_s}" if dur_s else "", clk_s) if p]
+        meta_txt = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+        if comp.get("is_error"):
+            banner = f"  ─── ✖ 本轮执行出错{meta_txt} ───"
+            lines.append(("done_err", banner))
+        else:
+            banner = f"  ─── ✓ 本轮回复已完成{meta_txt} ───"
+            lines.append(("done_ok", banner))
     if not lines:
         lines = [("muted", "  暂无消息，在下方输入指令，或点击左侧项目 [+] 新建桌面对话。")]
 
@@ -357,6 +384,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         "warn": curses.color_pair(P_AMBER) | curses.A_BOLD,
         "error": curses.color_pair(P_RED) | curses.A_BOLD,
         "running": curses.color_pair(P_GREEN) | curses.A_BOLD,
+        "done_ok": curses.color_pair(P_GREEN) | curses.A_BOLD,
+        "done_err": curses.color_pair(P_RED) | curses.A_BOLD,
         "thought_body": curses.color_pair(P_MUTED),
         "muted": curses.color_pair(P_MUTED),
         "body": curses.color_pair(P_NORMAL),
@@ -472,7 +501,6 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     line_cnt = len(app.input_buf.lines)
     ln_tag = f" · Ln {app.input_buf.row + 1}/{line_cnt}" if line_cnt > 1 else ""
     run_hint = " · 运行中: Enter排队 / ^G立即发送" if app.is_running else " · ^J/Shift+Enter换行"
-    in_hdr = f"─── [{model_tag}]{ln_tag}{run_hint} "
     send_btn = " ⚡ 立即发送 " if app.is_running else " ↵ 发送 "
     send_pair = P_BTN_WARN if app.is_running else P_MODE_INSERT
     send_w = display_width(send_btn)
@@ -483,6 +511,13 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     _safe_addstr(stdscr, dock_y, 3, model_pill, curses.color_pair(P_CYAN) | curses.A_BOLD)
     _add_hit(app, dock_y, 3, 3 + display_width(model_pill) - 1, "model", None)
     hint_x = 3 + display_width(model_pill)
+    if has_completed_cur:
+        dur_s = str(comp.get("elapsed_str") or "")
+        done_pill = f" ✖ 出错 " if comp.get("is_error") else (f" ✓ 已完成 {dur_s} " if dur_s else " ✓ 已完成 ")
+        done_pair = P_BTN_DENY if comp.get("is_error") else P_MODE_RUNNING
+        if hint_x + display_width(done_pill) + 2 < w - send_w:
+            _safe_addstr(stdscr, dock_y, hint_x + 1, done_pill, curses.color_pair(done_pair) | curses.A_BOLD)
+            hint_x += display_width(done_pill) + 1
     rest_hdr = f"{ln_tag}{run_hint} "
     _safe_addstr(
         stdscr,
@@ -518,6 +553,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     # ── 7) Lualine-style Global Statusline (row h - 1) ──
     bar_y = h - 1
     _safe_addstr(stdscr, bar_y, 0, " " * (w - 1), curses.color_pair(P_STATUS_MID))
+    done_flash = bool(has_completed_cur and now < float(comp.get("banner_until") or 0.0) and app.input_buf.is_empty)
     if app.select_mode:
         mode_lbl, mode_pair = " SELECT ", P_MODE_APPROVAL
     elif has_approval:
@@ -526,6 +562,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         mode_lbl, mode_pair = " SIDEBAR ", P_MODE_SIDEBAR
     elif app.is_running:
         mode_lbl, mode_pair = " RUNNING ", P_MODE_RUNNING
+    elif done_flash:
+        mode_lbl, mode_pair = (" ✖ ERROR ", P_BTN_DENY) if comp.get("is_error") else (" ✓ DONE ", P_MODE_RUNNING)
     else:
         mode_lbl, mode_pair = " INSERT ", P_MODE_INSERT
 
@@ -552,7 +590,6 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     right_pill = f" {app.theme_name} │ v{__version__} "
     right_w = display_width(right_pill)
 
-    now = time.monotonic()
     has_toast = bool(app.toast and now < app.toast_until)
     if app.select_mode:
         mid_msg = " 自由拖选模式：直接鼠标拖选并复制（PgUp/PgDn翻页 · 按 F3 或 Esc 恢复点击模式）"

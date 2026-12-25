@@ -474,3 +474,91 @@ def test_live_tools_role_renders_in_chat_lines() -> None:
     assert "进行中" in joined and "run_command" in joined and "plan.md" in joined
     assert "Analyzing root cause" in joined
 
+
+def test_run_completion_indicators_active_and_background(tmp_path: Path, monkeypatch: Any) -> None:
+    import time
+    from agyd.projects import build_sidebar_rows
+    from agyd.tui import AgydTUI, format_elapsed
+
+    assert format_elapsed(0.2) == "<1s"
+    assert format_elapsed(18.7) == "18s"
+    assert format_elapsed(125.0) == "2m05s"
+    assert format_elapsed(3900.0) == "1h05m"
+
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    bells: list[int] = []
+    monkeypatch.setattr(app, "_ring_bell", lambda: bells.append(1))
+    monkeypatch.setattr(app, "_async_open_conv", lambda cid, restart_sse=True: app.unread_done_ids.discard(cid))
+    monkeypatch.setattr(app, "_async_fetch_list", lambda select_id="": None)
+
+    # 1) Active conversation transitions from running -> done via SSE state
+    app.active_id = "conv-active"
+    app.is_running = True
+    app.run_started_at = time.monotonic() - 14.0
+    app.messages = [{"role": "assistant", "text": "已完成修改", "step_index": 3}]
+    app._apply_sse("conv-active", "state", {"is_running": False, "active_tool": ""})
+
+    assert app.completed_info is not None
+    assert app.completed_info["conv_id"] == "conv-active"
+    assert app.completed_info["is_error"] is False
+    assert app.completed_info["elapsed_str"].endswith("s")
+    assert "回复已完成" in app.toast
+    assert len(bells) == 1
+
+    # Calling _on_active_run_finished again immediately does not double-ring
+    app._on_active_run_finished("conv-active")
+    assert len(bells) == 1
+
+    # 2) Background conversation transitions running -> done across list_ok updates
+    proj_list = [{"id": "p1", "name": "agyd", "is_git": True, "is_system": False}]
+    app.events.put(
+        (
+            "list_ok",
+            (
+                {
+                    "bridge": {"can_send": True},
+                    "projects": proj_list,
+                    "conversations": [
+                        {"id": "conv-active", "title": "当前对话", "project_id": "p1", "is_running": False},
+                        {"id": "conv-bg", "title": "后台打包任务", "project_id": "p1", "is_running": True},
+                    ],
+                },
+                "",
+            ),
+        )
+    )
+    app._drain_events()
+    assert app.unread_done_ids == set()
+
+    app.events.put(
+        (
+            "list_ok",
+            (
+                {
+                    "bridge": {"can_send": True},
+                    "projects": proj_list,
+                    "conversations": [
+                        {"id": "conv-active", "title": "当前对话", "project_id": "p1", "is_running": False},
+                        {"id": "conv-bg", "title": "后台打包任务", "project_id": "p1", "is_running": False},
+                    ],
+                },
+                "",
+            ),
+        )
+    )
+    app._drain_events()
+    assert "conv-bg" in app.unread_done_ids
+    assert len(bells) == 2
+    assert "后台对话已完成" in app.toast
+
+    # Folder group carries done_count so even collapsed folders show ✓1
+    rows = build_sidebar_rows(app.conversations, app.projects, set(), active_conv_id="conv-active", done_ids=app.unread_done_ids)
+    grp = next(r for r in rows if r["kind"] == "group" and r["group_id"] == "p1")
+    assert grp["done_count"] == 1
+
+    # Opening the completed background conversation clears its unread-done badge
+    app._async_open_conv("conv-bg")
+    assert "conv-bg" not in app.unread_done_ids
+
+

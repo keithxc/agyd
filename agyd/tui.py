@@ -54,6 +54,20 @@ _MOUSE_ON_SEQ = "\x1b[?1000h\x1b[?1006h"
 _MOUSE_OFF_SEQ = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
 
 
+def format_elapsed(seconds: float) -> str:
+    """Format run duration concisely (e.g. '<1s', '18s', '2m05s', '1h04m')."""
+    secs = int(max(0.0, seconds))
+    if secs < 1:
+        return "<1s"
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem_s = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m{rem_s:02d}s"
+    hrs, rem_m = divmod(mins, 60)
+    return f"{hrs}h{rem_m:02d}m"
+
+
 class AgydTUI:
     def __init__(self, client: AgydClient, *, initial_conv_id: str = "") -> None:
         self.client = client
@@ -87,6 +101,12 @@ class AgydTUI:
         self.desktop_preset_short = DESKTOP_PERMISSION_PRESETS.get(preset_key, ("⚡ Turbo", ""))[0]
         self.is_running = False
         self.active_tool = ""
+        self.run_started_at: float = 0.0
+        self.completed_info: dict[str, Any] | None = None
+        self._known_running_ids: set[str] = set()
+        self._list_initialized: bool = False
+        self.unread_done_ids: set[str] = set()
+        self._last_term_title: str = ""
         self.max_step = 0
         self.min_step = 0
         self.has_more = False
@@ -166,6 +186,71 @@ class AgydTUI:
     def _set_toast(self, msg: str, seconds: float = 3.0) -> None:
         self.toast = msg
         self.toast_until = time.monotonic() + seconds
+
+    def _ring_bell(self) -> None:
+        try:
+            curses.beep()
+        except Exception:
+            pass
+
+    def _sync_term_title(self) -> None:
+        """Update terminal window/tab title via OSC 0 so unfocused SSH tabs show run/done state."""
+        title = str(self.detail.get("title") or "").strip()[:32]
+        now = time.monotonic()
+        done_active = (
+            self.completed_info is not None
+            and self.completed_info.get("conv_id") == self.active_id
+            and now < float(self.completed_info.get("banner_until") or 0.0)
+        )
+        if self.pending_approvals:
+            prefix = "⚠ 待确认"
+        elif self.is_running:
+            prefix = "◌ 运行中"
+        elif done_active:
+            prefix = "✖ 出错" if self.completed_info and self.completed_info.get("is_error") else "✓ 已完成"
+        elif self.unread_done_ids:
+            prefix = f"✓ 完成×{len(self.unread_done_ids)}"
+        else:
+            prefix = "agyd"
+        new_title = f"{prefix} · {title}" if (title and prefix != "agyd") else (f"agyd · {title}" if title else prefix)
+        if new_title != self._last_term_title:
+            self._last_term_title = new_title
+            try:
+                if sys.stdout.isatty():
+                    clean = new_title.replace("\x07", "").replace("\x1b", "")
+                    sys.stdout.write(f"\x1b]0;{clean}\x07")
+                    sys.stdout.flush()
+            except Exception:
+                pass
+
+    def _on_active_run_finished(self, conv_id: str) -> None:
+        """Record visible run-completion banner, toast, and terminal bell exactly once per turn."""
+        if not conv_id:
+            return
+        now = time.monotonic()
+        if (
+            self.completed_info is not None
+            and self.completed_info.get("conv_id") == conv_id
+            and (now - float(self.completed_info.get("ended_at") or 0.0)) < 3.0
+        ):
+            return
+        elapsed_str = format_elapsed(now - self.run_started_at) if self.run_started_at > 0.0 else ""
+        self.run_started_at = 0.0
+        is_error = bool(self.messages and self.messages[-1].get("role") == "error")
+        self.completed_info = {
+            "conv_id": conv_id,
+            "ended_at": now,
+            "banner_until": now + 15.0,
+            "elapsed_str": elapsed_str,
+            "clock": time.strftime("%H:%M:%S"),
+            "is_error": is_error,
+        }
+        self._ring_bell()
+        dur_part = f" (耗时 {elapsed_str})" if elapsed_str else ""
+        if is_error:
+            self._set_toast(f"✖ AGY 执行中断/出错{dur_part}", 8.0)
+        else:
+            self._set_toast(f"✓ AGY 回复已完成{dur_part} · 可继续输入", 8.0)
 
     def _toggle_select_mode(self, enable: bool | None = None) -> None:
         """Toggle native terminal mouse drag-selection by releasing/restoring SGR 1006 + curses mouse."""
@@ -260,6 +345,7 @@ class AgydTUI:
             self.collapsed_groups,
             filter_text=self.sidebar_filter,
             active_conv_id=self.active_id,
+            done_ids=self.unread_done_ids,
         )
         if prev_selected_cid:
             for idx, r in enumerate(self.sidebar_rows):
@@ -288,9 +374,14 @@ class AgydTUI:
             return
         changed = conv_id != self.active_id
         self.active_id = conv_id
+        self.unread_done_ids.discard(conv_id)
         if changed:
             self._stop_sse()
             self.pin_bottom = True
+            self.is_running = False
+            self.active_tool = ""
+            self.run_started_at = 0.0
+            self.completed_info = None
             self.pending_approvals = []
             self.active_question = None
             self.pending_feedback_artifact = None
@@ -341,6 +432,9 @@ class AgydTUI:
         self.messages.append(opt)
         self.pin_bottom = True
         self.is_running = True
+        self.run_started_at = time.monotonic()
+        self.completed_info = None
+        self.unread_done_ids.discard(cid)
         model = self.selected_model
 
         def _job() -> None:
@@ -373,6 +467,29 @@ class AgydTUI:
                 local_projs = scan_local_projects() if self._is_loopback_hub() else []
                 self.projects = merge_projects(data.get("projects") or [], local_projs)
                 self.conversations = data.get("conversations") or []
+
+                all_ids = {str(c.get("id") or "") for c in self.conversations if c.get("id")}
+                cur_running = {str(c.get("id") or "") for c in self.conversations if c.get("is_running") and c.get("id")}
+                # Prune deleted or re-running conversations from unread done badges
+                self.unread_done_ids &= (all_ids - cur_running)
+                if self._list_initialized:
+                    finished_bg = [
+                        c
+                        for c in self.conversations
+                        if str(c.get("id") or "") in (self._known_running_ids - cur_running)
+                        and str(c.get("id") or "") != self.active_id
+                    ]
+                    if finished_bg:
+                        for fc in finished_bg:
+                            self.unread_done_ids.add(str(fc["id"]))
+                        self._ring_bell()
+                        first_title = str(finished_bg[0].get("title") or finished_bg[0].get("id", "")[:8])
+                        if len(finished_bg) == 1:
+                            self._set_toast(f"✓ 后台对话已完成: {first_title}（点顶部 [✓ 完成] 或左侧查看）", 8.0)
+                        else:
+                            self._set_toast(f"✓ {len(finished_bg)} 个后台对话已完成（点顶部 [✓ 完成×{len(self.unread_done_ids)}] 查看）", 8.0)
+                self._known_running_ids = cur_running
+                self._list_initialized = True
 
                 target = wanted or self.active_id or self.initial_conv_id
                 if not target and self.conversations:
@@ -418,15 +535,28 @@ class AgydTUI:
                 if self._is_loopback_hub():
                     pkey = read_desktop_permission_preset()
                     self.desktop_preset_short = DESKTOP_PERMISSION_PRESETS.get(pkey, ("⚡ Turbo", ""))[0]
+                was_same_running = (not should_start_sse) and self.is_running and (cid == self.active_id)
                 self.mobile_approval_enabled = bool(det.get("mobile_approval_enabled", self.approval_intercept))
                 self.is_running = bool(det.get("is_running"))
                 self.active_tool = str(det.get("active_tool") or "")
+                if self.is_running:
+                    if self.run_started_at <= 0.0:
+                        self.run_started_at = time.monotonic()
+                    self.completed_info = None
+                elif self.completed_info is not None and self.completed_info.get("conv_id") == cid:
+                    self.completed_info["is_error"] = bool(self.messages and self.messages[-1].get("role") == "error")
                 self.max_step = int(det.get("max_step") or 0)
                 self.min_step = int(det.get("min_step") or 0)
                 self.has_more = bool(det.get("has_more"))
                 if should_start_sse:
                     self._start_sse(self.active_id, self.max_step)
-                if not self.is_running:
+                if was_same_running and not self.is_running:
+                    if self.queued_messages:
+                        self._set_toast("✓ 本轮已完成，自动发送队列中的下一条…", 3.0)
+                        self._flush_next_queued()
+                    else:
+                        self._on_active_run_finished(cid)
+                elif not self.is_running:
                     self._flush_next_queued()
             elif kind == "older_ok":
                 cid, det = payload
@@ -484,14 +614,23 @@ class AgydTUI:
                 self.pending_feedback_artifact = data.get("pending_feedback_artifact")
             if "mobile_approval_enabled" in data:
                 self.mobile_approval_enabled = bool(data.get("mobile_approval_enabled"))
+            if not was_running and self.is_running:
+                self.run_started_at = time.monotonic()
+                self.completed_info = None
             if self.pending_approvals and self.pending_approvals[0]["id"] != prev_apr:
-                curses.beep()
+                self._ring_bell()
                 self._set_toast("⚠ 收到 AGY 权限确认：点击按钮、按 ^Y 或输 y 回车处理", 6.0)
             if was_running and not self.is_running:
-                # Refresh messages without killing SSE socket unnecessarily!
-                self._async_open_conv(self.active_id, restart_sse=False)
-                self._async_fetch_list()
-                self._flush_next_queued()
+                if self.queued_messages:
+                    self._set_toast("✓ 本轮已完成，自动发送队列中的下一条…", 3.0)
+                    self._async_open_conv(self.active_id, restart_sse=False)
+                    self._async_fetch_list()
+                    self._flush_next_queued()
+                else:
+                    self._on_active_run_finished(cid)
+                    # Refresh messages without killing SSE socket unnecessarily!
+                    self._async_open_conv(self.active_id, restart_sse=False)
+                    self._async_fetch_list()
         elif evt == "delta":
             incoming = data.get("messages") or []
             if any(m.get("role") == "user" for m in incoming):
@@ -537,6 +676,7 @@ class AgydTUI:
                 self._drain_events()
                 if time.monotonic() - self._last_list_refresh > 8.0:
                     self._async_fetch_list()
+                self._sync_term_title()
                 render_tui(stdscr, self)
                 ev, val = read_term_event(stdscr, default_timeout=90)
                 if ev == "NONE":
@@ -544,7 +684,7 @@ class AgydTUI:
                 self._handle_event(stdscr, ev, val)
         finally:
             try:
-                sys.stdout.write(_BRACKETED_PASTE_OFF + _MOUSE_OFF_SEQ)
+                sys.stdout.write(_BRACKETED_PASTE_OFF + _MOUSE_OFF_SEQ + "\x1b]0;agyd\x07")
                 sys.stdout.flush()
             except Exception:
                 pass
@@ -597,10 +737,25 @@ class AgydTUI:
         *,
         anchor: tuple[int, int, bool] | None = None,
     ) -> None:
-        if action == "select_conv":
+        if action == "jump_next_done":
+            target_cid = ""
+            for c in self.conversations:
+                cid = str(c.get("id") or "")
+                if cid in self.unread_done_ids:
+                    target_cid = cid
+                    break
+            if not target_cid and self.unread_done_ids:
+                target_cid = next(iter(self.unread_done_ids))
+            if target_cid:
+                self.unread_done_ids.discard(target_cid)
+                self._async_open_conv(target_cid)
+                self._rebuild_sidebar(keep_conv_id=target_cid)
+                self.focus = "input"
+        elif action == "select_conv":
             row_i, cid = payload
             self.sidebar_idx = row_i
             self._async_open_conv(cid)
+            self._rebuild_sidebar(keep_conv_id=cid)
             self.focus = "input"
         elif action == "toggle_group":
             row_i, gid = payload
