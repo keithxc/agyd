@@ -1,11 +1,33 @@
-"""Interactive curses modal dialogs for agyd (Approvals, ask_question, Artifacts, Diff, Pickers)."""
+"""Neovim-styled rounded curses modal dialogs with mouse support (Approvals, Folder Projects, Pickers, Diff, Artifacts)."""
 
 from __future__ import annotations
 
 import curses
+import time
+from pathlib import Path
 from typing import Any
 
-from .formatters import display_width, format_question_answers, truncate_width, wrap_cjk
+from .formatters import char_width, display_width, format_question_answers, truncate_width, wrap_cjk
+from .theme import (
+    P_ACCENT,
+    P_AMBER,
+    P_BORDER_FOCUS,
+    P_BTN_ALLOW,
+    P_BTN_ALWAYS,
+    P_BTN_DENY,
+    P_BTN_WARN,
+    P_CYAN,
+    P_FOLDER,
+    P_GREEN,
+    P_MUTED,
+    P_NORMAL,
+    P_RED,
+    P_SEL_ROW,
+)
+
+WHEEL_UP = getattr(curses, "BUTTON4_PRESSED", 0x10000)
+WHEEL_DOWN = getattr(curses, "BUTTON5_PRESSED", 0x200000)
+LEFT_CLICK = curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_DOUBLE_CLICKED
 
 
 def _safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
@@ -19,41 +41,86 @@ def _safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -
         pass
 
 
-def _make_modal(stdscr: curses.window, height_ratio: float, width_ratio: float, title: str, footer: str) -> curses.window:
+def draw_rounded_box(win: curses.window, title: str, footer: str, border_pair: int = P_BORDER_FOCUS) -> None:
+    """Draw a Snacks/Neovim-style rounded floating frame (`╭─╮│╰─╯`)."""
+    h, w = win.getmaxyx()
+    if h < 4 or w < 10:
+        return
+    b_attr = curses.color_pair(border_pair)
+    _safe_addstr(win, 0, 0, "╭" + "─" * (w - 2) + "╮", b_attr)
+    for row in range(1, h - 1):
+        _safe_addstr(win, row, 0, "│", b_attr)
+        _safe_addstr(win, row, w - 1, "│", b_attr)
+    _safe_addstr(win, h - 1, 0, "╰" + "─" * (w - 2) + "╯", b_attr)
+    if title:
+        _safe_addstr(win, 0, 2, f" {title} ", curses.color_pair(P_CYAN) | curses.A_BOLD)
+    if footer:
+        _safe_addstr(win, h - 1, 2, f" {footer} ", curses.color_pair(P_MUTED))
+
+
+def _make_modal(
+    stdscr: curses.window,
+    height_ratio: float,
+    width_ratio: float,
+    title: str,
+    footer: str,
+    *,
+    border_pair: int = P_BORDER_FOCUS,
+    min_h: int = 10,
+    min_w: int = 44,
+) -> tuple[curses.window, int, int]:
     sh, sw = stdscr.getmaxyx()
-    mh = max(12, min(sh - 2, int(sh * height_ratio)))
-    mw = max(44, min(sw - 4, int(sw * width_ratio)))
+    mh = max(min_h, min(sh - 2, int(sh * height_ratio)))
+    mw = max(min_w, min(sw - 4, int(sw * width_ratio)))
     my = max(1, (sh - mh) // 2)
     mx = max(2, (sw - mw) // 2)
     win = curses.newwin(mh, mw, my, mx)
     win.keypad(True)
     win.erase()
-    win.box()
-    _safe_addstr(win, 0, 2, f" {title} ", curses.color_pair(2) | curses.A_BOLD)
-    _safe_addstr(win, mh - 1, 2, f" {footer} ", curses.color_pair(4))
-    return win
+    draw_rounded_box(win, title, footer, border_pair=border_pair)
+    return win, my, mx
 
 
 def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: str = "") -> str | None:
-    """Single-line UTF-8/CJK text prompt modal. Enter confirms, Esc cancels."""
+    """Single-line UTF-8/CJK text prompt modal with accurate cursor tracking. Enter confirms, Esc cancels."""
     buf = list(initial)
     cursor = len(buf)
     while True:
-        win = _make_modal(stdscr, 0.30, 0.72, title, "Enter 确认 · Esc 取消")
+        win, _, _ = _make_modal(stdscr, 0.30, 0.74, title, "Enter 确认 · Ctrl-U 清空 · Esc 取消", min_h=9)
         mh, mw = win.getmaxyx()
-        _safe_addstr(win, 2, 2, subtitle, curses.color_pair(4))
-        field_w = mw - 6
+        _safe_addstr(win, 2, 2, subtitle, curses.color_pair(P_MUTED))
+        field_w = max(12, mw - 6)
         text = "".join(buf)
-        # Keep tail visible if longer than box width
-        vis = text
-        while display_width(vis) > field_w - 2 and len(vis) > 1:
-            vis = vis[1:]
-        _safe_addstr(win, 4, 2, "┌" + "─" * (field_w + 1) + "┐", curses.color_pair(2))
+
+        # Horizontal scroll around cursor so cursor stays inside box
+        prefix_w = display_width(text[:cursor])
+        skip = max(0, prefix_w - (field_w - 2))
+        vis_chars: list[str] = []
+        seen = 0
+        drawn = 0
+        cur_x = 0
+        for ci, ch in enumerate(text):
+            cw = char_width(ch)
+            if ci == cursor:
+                cur_x = drawn
+            if seen + cw <= skip:
+                seen += cw
+                continue
+            if drawn + cw > field_w:
+                break
+            vis_chars.append(ch)
+            drawn += cw
+            seen += cw
+        if cursor >= len(text):
+            cur_x = drawn
+        vis = "".join(vis_chars)
+
+        _safe_addstr(win, 4, 2, "╭" + "─" * (field_w + 1) + "╮", curses.color_pair(P_ACCENT))
         _safe_addstr(win, 5, 2, "│ " + vis + " " * max(0, field_w - display_width(vis)) + "│", curses.A_BOLD)
-        _safe_addstr(win, 6, 2, "└" + "─" * (field_w + 1) + "┘", curses.color_pair(2))
+        _safe_addstr(win, 6, 2, "╰" + "─" * (field_w + 1) + "╯", curses.color_pair(P_ACCENT))
         curses.curs_set(1)
         try:
-            win.move(5, min(mw - 3, 4 + display_width(vis)))
+            win.move(5, min(mw - 3, 4 + cur_x))
         except curses.error:
             pass
         win.refresh()
@@ -61,7 +128,10 @@ def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: 
             key = win.get_wch()
         except curses.error:
             continue
-        if key in ("\x1b", 27):
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
+        if key in ("\x1b", 27, "\x03"):
             return None
         if key in ("\n", "\r", curses.KEY_ENTER):
             return "".join(buf).strip()
@@ -69,10 +139,20 @@ def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: 
             if cursor > 0:
                 buf.pop(cursor - 1)
                 cursor -= 1
+        elif key == curses.KEY_DC:
+            if cursor < len(buf):
+                buf.pop(cursor)
         elif key == curses.KEY_LEFT:
             cursor = max(0, cursor - 1)
         elif key == curses.KEY_RIGHT:
             cursor = min(len(buf), cursor + 1)
+        elif key in (curses.KEY_HOME, "\x01"):
+            cursor = 0
+        elif key in (curses.KEY_END, "\x05"):
+            cursor = len(buf)
+        elif key == "\x15":
+            buf.clear()
+            cursor = 0
         elif isinstance(key, str) and key.isprintable():
             buf.insert(cursor, key)
             cursor += 1
@@ -85,7 +165,7 @@ def run_picker_modal(
     *,
     selected_id: str | None = None,
 ) -> str | None:
-    """List selector modal returning chosen option ID, or None on Esc."""
+    """List selector modal with mouse click & wheel support returning chosen option ID, or None on Esc."""
     if not options:
         return None
     idx = 0
@@ -97,7 +177,7 @@ def run_picker_modal(
     scroll = 0
     curses.curs_set(0)
     while True:
-        win = _make_modal(stdscr, 0.65, 0.68, title, "↑/↓ 选择 · Enter 确认 · Esc 取消")
+        win, my, mx = _make_modal(stdscr, 0.68, 0.70, title, "↑/↓ 或滚轮 · Enter/点击确认 · Esc 取消")
         mh, mw = win.getmaxyx()
         vis_h = max(3, mh - 4)
         if idx < scroll:
@@ -111,14 +191,36 @@ def run_picker_modal(
             oid, label = options[item_i]
             mark = "● " if oid == selected_id else "  "
             line = f"{mark}{label}"
-            attr = (curses.color_pair(2) | curses.A_REVERSE | curses.A_BOLD) if item_i == idx else curses.A_NORMAL
+            attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if item_i == idx else curses.color_pair(P_NORMAL)
             _safe_addstr(win, 2 + row_i, 2, line + " " * max(0, mw - 5 - display_width(line)), attr)
         win.refresh()
         try:
             key = win.get_wch()
         except curses.error:
             continue
-        if key in ("\x1b", 27, "q"):
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
+        if key == curses.KEY_MOUSE:
+            try:
+                _, cx, cy, _, bstate = curses.getmouse()
+            except curses.error:
+                continue
+            if bstate & WHEEL_UP:
+                idx = max(0, idx - 3)
+            elif bstate & WHEEL_DOWN:
+                idx = min(len(options) - 1, idx + 3)
+            elif bstate & LEFT_CLICK:
+                rel_y = cy - my
+                rel_x = cx - mx
+                if 2 <= rel_y < 2 + vis_h and 1 <= rel_x < mw - 1:
+                    clicked = scroll + (rel_y - 2)
+                    if 0 <= clicked < len(options):
+                        return options[clicked][0]
+                elif rel_y < 0 or rel_y >= mh or rel_x < 0 or rel_x >= mw:
+                    return None
+            continue
+        if key in ("\x1b", 27, "q", "\x03"):
             return None
         if key in ("\n", "\r", curses.KEY_ENTER):
             return options[idx][0]
@@ -128,44 +230,113 @@ def run_picker_modal(
             idx = (idx + 1) % len(options)
 
 
-def run_approval_modal(stdscr: curses.window, approval: dict[str, Any]) -> tuple[str, str, bool] | None:
-    """PreToolUse interactive approval dialog. Returns (decision, reason, always_allow) or None."""
+def run_approval_modal(
+    stdscr: curses.window,
+    approval: dict[str, Any],
+    *,
+    app: Any = None,
+    queue_total: int = 1,
+) -> tuple[str, str, bool] | None:
+    """Non-blocking PreToolUse approval dialog with live countdown, SSE sync & clickable buttons."""
     curses.curs_set(0)
+    apr_id = str(approval.get("id") or "")
     tool_name = str(approval.get("tool_name") or "tool")
     summary = str(approval.get("summary") or "")
     preview = str(
         approval.get("command_preview") or approval.get("file_path") or approval.get("args_preview") or ""
     )
-    expires = approval.get("expires_in_sec")
+    started_at = time.monotonic()
+    base_expires = int(approval.get("expires_in_sec") or 0)
 
     while True:
-        footer = "[y]允许  [a]本会话同类放行  [n]拒绝  [r]附原因拒绝  [Esc]稍后"
-        win = _make_modal(stdscr, 0.56, 0.78, f"⚠ AGY 请求确认 · {tool_name}", footer)
+        if app is not None:
+            app._drain_events()
+            # Auto-close cleanly if resolved externally (e.g. Desktop or Larum iOS).
+            live = next((a for a in app.pending_approvals if a.get("id") == apr_id), None)
+            if live is None and apr_id:
+                app._set_toast("该审批已在桌面或手机端处理", 2.5)
+                return None
+            if live is not None:
+                queue_total = len(app.pending_approvals)
+                if live.get("expires_in_sec"):
+                    base_expires = int(live["expires_in_sec"])
+                    started_at = time.monotonic()
+
+        rem = max(0, base_expires - int(time.monotonic() - started_at)) if base_expires else 0
+        q_tag = f" (1/{queue_total})" if queue_total > 1 else ""
+        title = f"⚠ AGY 请求确认{q_tag} · {tool_name}"
+        footer = "点按钮或按键: [y]允许  [a]本会话放行  [n]拒绝  [r]附原因  [Esc]稍后"
+        win, my, mx = _make_modal(stdscr, 0.62, 0.80, title, footer, border_pair=P_AMBER)
+        win.timeout(250)
         mh, mw = win.getmaxyx()
+
         row = 2
-        if expires:
-            _safe_addstr(win, row, 2, f"剩余等待时间：约 {expires}s", curses.color_pair(5) | curses.A_BOLD)
+        if rem > 0:
+            _safe_addstr(win, row, 2, f"⏱ 剩余等待时间：约 {rem}s", curses.color_pair(P_AMBER) | curses.A_BOLD)
             row += 1
         for wl in wrap_cjk(f"操作摘要：{summary}", mw - 5):
-            if row < mh - 3:
+            if row < mh - 5:
                 _safe_addstr(win, row, 2, wl, curses.A_BOLD)
                 row += 1
         row += 1
-        if preview and row < mh - 3:
-            _safe_addstr(win, row, 2, "详细参数 / 命令预览：", curses.color_pair(4))
+        if preview and row < mh - 5:
+            _safe_addstr(win, row, 2, "详细参数 / 命令预览：", curses.color_pair(P_MUTED))
             row += 1
             for wl in wrap_cjk(preview, mw - 6):
-                if row < mh - 2:
-                    _safe_addstr(win, row, 3, wl, curses.color_pair(6))
+                if row < mh - 4:
+                    _safe_addstr(win, row, 3, wl, curses.color_pair(P_CYAN))
                     row += 1
+
+        # Clickable button strip at bottom of modal
+        btn_y = mh - 3
+        buttons = [
+            ("allow", " ✓ 允许 (y) ", P_BTN_ALLOW),
+            ("always", " ✓ 同类放行 (a) ", P_BTN_ALWAYS),
+            ("deny", " ✕ 拒绝 (n) ", P_BTN_DENY),
+            ("reason", " ✎ 附原因 (r) ", P_BTN_WARN),
+        ]
+        btn_zones: list[tuple[int, int, str]] = []
+        bx = 2
+        for bid, blabel, bpair in buttons:
+            bw = display_width(blabel)
+            if bx + bw < mw - 2:
+                _safe_addstr(win, btn_y, bx, blabel, curses.color_pair(bpair) | curses.A_BOLD)
+                btn_zones.append((bx, bx + bw - 1, bid))
+                bx += bw + 2
+
         win.refresh()
         try:
             key = win.get_wch()
         except curses.error:
             continue
-        if key in ("\x1b", 27):
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
+        if key == curses.KEY_MOUSE:
+            try:
+                _, cx, cy, _, bstate = curses.getmouse()
+            except curses.error:
+                continue
+            if bstate & LEFT_CLICK:
+                rel_y = cy - my
+                rel_x = cx - mx
+                if rel_y == btn_y:
+                    for x1, x2, bid in btn_zones:
+                        if x1 <= rel_x <= x2:
+                            if bid == "allow":
+                                return ("allow", "", False)
+                            if bid == "always":
+                                return ("allow", "", True)
+                            if bid == "deny":
+                                return ("deny", "", False)
+                            if bid == "reason":
+                                reason = run_prompt_modal(stdscr, "拒绝执行原因", f"说明为何拒绝 {tool_name}：")
+                                if reason is not None:
+                                    return ("deny", reason, False)
+            continue
+        if key in ("\x1b", 27, "\x03"):
             return None
-        if key in ("y", "Y", "\n", "\r"):
+        if key in ("y", "Y", "\n", "\r", curses.KEY_ENTER):
             return ("allow", "", False)
         if key in ("a", "A"):
             return ("allow", "", True)
@@ -177,8 +348,160 @@ def run_approval_modal(stdscr: curses.window, approval: dict[str, Any]) -> tuple
                 return ("deny", reason, False)
 
 
+def run_folder_project_modal(stdscr: curses.window, start_dir: Path | None = None) -> tuple[str, str, bool] | None:
+    """Interactive folder picker + new-folder creator to add a directory as an Antigravity Project.
+
+    Returns `(folder_path, project_name, create_dir)` or None if cancelled.
+    """
+    cur_dir = (start_dir or (Path.home() / "mygit")).expanduser()
+    if not cur_dir.is_dir():
+        cur_dir = Path.home()
+    cur_dir = cur_dir.resolve()
+    idx = 0
+    scroll = 0
+    curses.curs_set(0)
+
+    while True:
+        subdirs: list[Path] = []
+        try:
+            for entry in sorted(cur_dir.iterdir(), key=lambda p: p.name.lower()):
+                if entry.is_dir() and not entry.name.startswith("."):
+                    subdirs.append(entry)
+        except OSError:
+            pass
+
+        entries: list[tuple[str, str, Path | None]] = [
+            ("select_cur", f"✓ 添加当前文件夹为 Project：{cur_dir.name} ({cur_dir})", cur_dir),
+            ("manual", "+ 手动输入路径 / 新建文件夹…", None),
+        ]
+        if cur_dir.parent != cur_dir:
+            entries.append(("up", "↰ .. (返回上级目录)", cur_dir.parent))
+        for sd in subdirs:
+            git_mark = " [git]" if (sd / ".git").exists() else ""
+            entries.append(("dir", f"▸ {sd.name}/{git_mark}", sd))
+
+        idx = max(0, min(idx, len(entries) - 1))
+        title = f"◈ 添加文件夹为 Project · {cur_dir}"
+        footer = "Enter/点击进入或添加 · Space 直接选定高亮目录 · [n]输入/新建路径 · Esc 取消"
+        win, my, mx = _make_modal(stdscr, 0.76, 0.80, title, footer, border_pair=P_FOLDER)
+        mh, mw = win.getmaxyx()
+        vis_h = max(4, mh - 4)
+        if idx < scroll:
+            scroll = idx
+        elif idx >= scroll + vis_h:
+            scroll = idx - vis_h + 1
+
+        for row_i in range(vis_h):
+            ei = scroll + row_i
+            if ei >= len(entries):
+                break
+            kind, lbl, _ = entries[ei]
+            if ei == idx:
+                attr = curses.color_pair(P_SEL_ROW) | curses.A_BOLD
+            elif kind == "select_cur":
+                attr = curses.color_pair(P_GREEN) | curses.A_BOLD
+            elif kind == "manual":
+                attr = curses.color_pair(P_CYAN) | curses.A_BOLD
+            elif kind == "up":
+                attr = curses.color_pair(P_MUTED)
+            else:
+                attr = curses.color_pair(P_NORMAL)
+            _safe_addstr(win, 2 + row_i, 2, lbl + " " * max(0, mw - 5 - display_width(lbl)), attr)
+        win.refresh()
+
+        try:
+            key = win.get_wch()
+        except curses.error:
+            continue
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
+
+        chosen_idx: int | None = None
+        if key == curses.KEY_MOUSE:
+            try:
+                _, cx, cy, _, bstate = curses.getmouse()
+            except curses.error:
+                continue
+            if bstate & WHEEL_UP:
+                idx = max(0, idx - 3)
+            elif bstate & WHEEL_DOWN:
+                idx = min(len(entries) - 1, idx + 3)
+            elif bstate & LEFT_CLICK:
+                rel_y = cy - my
+                rel_x = cx - mx
+                if 2 <= rel_y < 2 + vis_h and 1 <= rel_x < mw - 1:
+                    clicked = scroll + (rel_y - 2)
+                    if 0 <= clicked < len(entries):
+                        chosen_idx = clicked
+            if chosen_idx is None:
+                continue
+        elif key in ("\x1b", 27, "q", "\x03"):
+            return None
+        elif key in (curses.KEY_UP, "k"):
+            idx = (idx - 1) % len(entries)
+            continue
+        elif key in (curses.KEY_DOWN, "j"):
+            idx = (idx + 1) % len(entries)
+            continue
+        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b", 127, "h", curses.KEY_LEFT):
+            if cur_dir.parent != cur_dir:
+                cur_dir = cur_dir.parent
+                idx = 0
+                scroll = 0
+            continue
+        elif key in ("n", "N"):
+            chosen_idx = 1  # manual path / new folder
+        elif key == " ":
+            kind, _, target = entries[idx]
+            if kind in ("dir", "select_cur") and target is not None:
+                pname = run_prompt_modal(stdscr, "确认 Project 名称", f"文件夹：{target}", target.name)
+                if pname is not None:
+                    return (str(target), pname or target.name, False)
+            continue
+        elif key in ("\n", "\r", curses.KEY_ENTER, "l", curses.KEY_RIGHT):
+            chosen_idx = idx
+        else:
+            continue
+
+        if chosen_idx is None:
+            continue
+        kind, _, target = entries[chosen_idx]
+        if kind == "up" and target is not None:
+            cur_dir = target
+            idx = 0
+            scroll = 0
+        elif kind == "dir" and target is not None:
+            cur_dir = target
+            idx = 0
+            scroll = 0
+        elif kind == "select_cur" and target is not None:
+            pname = run_prompt_modal(stdscr, "确认 Project 名称", f"文件夹：{target}", target.name)
+            if pname is not None:
+                return (str(target), pname or target.name, False)
+        elif kind == "manual":
+            raw_path = run_prompt_modal(
+                stdscr,
+                "添加文件夹 / 新建文件夹为 Project",
+                "输入文件夹路径（支持 ~，若目录不存在将自动新建）：",
+                str(cur_dir) + "/",
+            )
+            if not raw_path:
+                continue
+            p = Path(raw_path).expanduser()
+            create_dir = not p.exists()
+            pname = run_prompt_modal(
+                stdscr,
+                "Project 名称",
+                f"路径：{p}" + ("（将新建该文件夹）" if create_dir else ""),
+                p.name,
+            )
+            if pname is not None:
+                return (str(p), pname or p.name, create_dir)
+
+
 def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | None:
-    """Interactive ask_question single/multi-select + custom Other input modal."""
+    """Interactive ask_question single/multi-select + custom Other input modal with mouse support."""
     questions = payload.get("questions") or []
     if not questions:
         return None
@@ -192,12 +515,12 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
         q = questions[q_idx]
         opts: list[str] = list(q.get("options") or [])
         multi = bool(q.get("is_multi_select"))
-        total_rows = len(opts) + 1  # last row is custom "其他"
+        total_rows = len(opts) + 1
         opt_idx = min(opt_idx, total_rows - 1)
 
         title = f"❓ AGY 选择 ({q_idx + 1}/{len(questions)})" + (" [多选]" if multi else " [单选]")
-        footer = "↑/↓ 移动 · Space/Enter 勾选 · [s]提交全部 · [←/→]切题 · Esc取消"
-        win = _make_modal(stdscr, 0.72, 0.80, title, footer)
+        footer = "↑/↓/点击 勾选 · [s]提交全部 · [←/→]切题 · Esc取消"
+        win, my, mx = _make_modal(stdscr, 0.74, 0.80, title, footer, border_pair=P_CYAN)
         mh, mw = win.getmaxyx()
 
         row = 2
@@ -206,6 +529,7 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
                 _safe_addstr(win, row, 2, wl, curses.A_BOLD)
                 row += 1
         row += 1
+        opt_start_row = row
 
         picked_list = selections.get(q_idx, [])
         for i, opt in enumerate(opts):
@@ -214,15 +538,15 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
             is_sel = opt in picked_list
             box = "[✓]" if (multi and is_sel) else ("[ ]" if multi else ("(●)" if is_sel else "( )"))
             label = f" {box} {i + 1}. {opt}"
-            attr = (curses.color_pair(2) | curses.A_REVERSE | curses.A_BOLD) if i == opt_idx else (
-                curses.color_pair(2) if is_sel else curses.A_NORMAL
+            attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if i == opt_idx else (
+                curses.color_pair(P_CYAN) if is_sel else curses.color_pair(P_NORMAL)
             )
             _safe_addstr(win, row, 2, label + " " * max(0, mw - 5 - display_width(label)), attr)
             row += 1
 
         custom_val = custom_inputs.get(q_idx, "")
-        other_lbl = f" [✎] 其他自定义：{custom_val or '(按 Enter 输入)'}"
-        other_attr = (curses.color_pair(2) | curses.A_REVERSE | curses.A_BOLD) if opt_idx == len(opts) else curses.color_pair(4)
+        other_lbl = f" [✎] 其他自定义：{custom_val or '(按 Enter 或点击输入)'}"
+        other_attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if opt_idx == len(opts) else curses.color_pair(P_MUTED)
         if row < mh - 2:
             _safe_addstr(win, row, 2, other_lbl + " " * max(0, mw - 5 - display_width(other_lbl)), other_attr)
         win.refresh()
@@ -231,7 +555,25 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
             key = win.get_wch()
         except curses.error:
             continue
-        if key in ("\x1b", 27):
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
+        if key == curses.KEY_MOUSE:
+            try:
+                _, cx, cy, _, bstate = curses.getmouse()
+            except curses.error:
+                continue
+            if bstate & LEFT_CLICK:
+                rel_y = cy - my
+                rel_x = cx - mx
+                if opt_start_row <= rel_y < opt_start_row + total_rows and 1 <= rel_x < mw - 1:
+                    opt_idx = rel_y - opt_start_row
+                    key = "\n"
+                else:
+                    continue
+            else:
+                continue
+        if key in ("\x1b", 27, "\x03"):
             return None
         if key in (curses.KEY_UP, "k"):
             opt_idx = (opt_idx - 1) % total_rows
@@ -290,29 +632,58 @@ def run_artifact_modal(
     *,
     request_feedback: bool = False,
 ) -> str | None:
-    """Scrollable Artifact viewer. Returns 'proceed' | 'changes' | None."""
+    """Scrollable Artifact viewer with mouse wheel & clickable Proceed button."""
     curses.curs_set(0)
     scroll = 0
     while True:
-        footer = "[p]批准执行(Proceed) · [c]提修改意见 · ↑/↓翻页 · Esc关闭" if request_feedback else "↑/↓/PgUp/PgDn 翻页 · Esc 关闭"
-        win = _make_modal(stdscr, 0.84, 0.88, f"📄 {filename}", footer)
+        footer = "[p]批准执行(Proceed) · [c]提修改意见 · 滚轮/↑↓翻页 · Esc关闭" if request_feedback else "滚轮/↑↓/PgUp/PgDn 翻页 · Esc 关闭"
+        win, my, mx = _make_modal(stdscr, 0.84, 0.88, f"📄 {filename}", footer, border_pair=P_CYAN)
         mh, mw = win.getmaxyx()
         lines = wrap_cjk(content, mw - 5)
-        vis_h = max(4, mh - 4)
+        vis_h = max(4, mh - (6 if request_feedback else 4))
         max_scroll = max(0, len(lines) - vis_h)
         scroll = max(0, min(scroll, max_scroll))
         for i in range(vis_h):
             if scroll + i >= len(lines):
                 break
             ln = lines[scroll + i]
-            attr = curses.color_pair(2) | curses.A_BOLD if ln.startswith("#") else curses.A_NORMAL
+            attr = curses.color_pair(P_CYAN) | curses.A_BOLD if ln.startswith("#") else curses.color_pair(P_NORMAL)
             _safe_addstr(win, 2 + i, 2, ln, attr)
+        btn_y = mh - 3
+        btn_zones: list[tuple[int, int, str]] = []
+        if request_feedback:
+            bx = 2
+            for bid, blbl, bpair in [("proceed", " ✓ 批准执行 Proceed (p) ", P_BTN_ALLOW), ("changes", " ✎ 提修改意见 (c) ", P_BTN_WARN)]:
+                bw = display_width(blbl)
+                _safe_addstr(win, btn_y, bx, blbl, curses.color_pair(bpair) | curses.A_BOLD)
+                btn_zones.append((bx, bx + bw - 1, bid))
+                bx += bw + 2
         win.refresh()
         try:
             key = win.get_wch()
         except curses.error:
             continue
-        if key in ("\x1b", 27, "q"):
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
+        if key == curses.KEY_MOUSE:
+            try:
+                _, cx, cy, _, bstate = curses.getmouse()
+            except curses.error:
+                continue
+            if bstate & WHEEL_UP:
+                scroll = max(0, scroll - 3)
+            elif bstate & WHEEL_DOWN:
+                scroll = min(max_scroll, scroll + 3)
+            elif (bstate & LEFT_CLICK) and request_feedback:
+                rel_y = cy - my
+                rel_x = cx - mx
+                if rel_y == btn_y:
+                    for x1, x2, bid in btn_zones:
+                        if x1 <= rel_x <= x2:
+                            return bid
+            continue
+        if key in ("\x1b", 27, "q", "\x03"):
             return None
         if request_feedback and key in ("p", "P"):
             return "proceed"
@@ -329,7 +700,7 @@ def run_artifact_modal(
 
 
 def run_diff_modal(stdscr: curses.window, diff_data: dict[str, Any]) -> None:
-    """Scrollable colorized Git diff viewer."""
+    """Scrollable colorized Git diff viewer with mouse wheel support."""
     curses.curs_set(0)
     repo = str(diff_data.get("repo_name") or "workspace")
     branch = str(diff_data.get("branch") or "")
@@ -345,7 +716,7 @@ def run_diff_modal(stdscr: curses.window, diff_data: dict[str, Any]) -> None:
 
     scroll = 0
     while True:
-        win = _make_modal(stdscr, 0.86, 0.90, "Git Diff Review", "↑/↓/PgUp/PgDn 滚动 · Esc/q 关闭")
+        win, _, _ = _make_modal(stdscr, 0.86, 0.90, "Git Diff Review", "滚轮/↑↓/PgUp/PgDn 滚动 · Esc/q 关闭", border_pair=P_ACCENT)
         mh, mw = win.getmaxyx()
         vis_h = max(4, mh - 4)
         max_scroll = max(0, len(rows) - vis_h)
@@ -354,22 +725,35 @@ def run_diff_modal(stdscr: curses.window, diff_data: dict[str, Any]) -> None:
             if scroll + i >= len(rows):
                 break
             kind, txt = rows[scroll + i]
-            attr = curses.A_NORMAL
+            attr = curses.color_pair(P_NORMAL)
             if kind == "add":
-                attr = curses.color_pair(3)
+                attr = curses.color_pair(P_GREEN)
             elif kind == "del":
-                attr = curses.color_pair(5)
+                attr = curses.color_pair(P_RED)
             elif kind in ("hunk", "file", "hdr"):
-                attr = curses.color_pair(2) | curses.A_BOLD
+                attr = curses.color_pair(P_CYAN) | curses.A_BOLD
             elif kind == "muted":
-                attr = curses.color_pair(4)
+                attr = curses.color_pair(P_MUTED)
             _safe_addstr(win, 2 + i, 2, txt, attr)
         win.refresh()
         try:
             key = win.get_wch()
         except curses.error:
             continue
-        if key in ("\x1b", 27, "q"):
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
+        if key == curses.KEY_MOUSE:
+            try:
+                _, _, _, _, bstate = curses.getmouse()
+            except curses.error:
+                continue
+            if bstate & WHEEL_UP:
+                scroll = max(0, scroll - 3)
+            elif bstate & WHEEL_DOWN:
+                scroll = min(max_scroll, scroll + 3)
+            continue
+        if key in ("\x1b", 27, "q", "\x03"):
             return
         if key in (curses.KEY_UP, "k"):
             scroll = max(0, scroll - 1)

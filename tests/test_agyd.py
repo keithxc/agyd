@@ -196,3 +196,147 @@ def test_client_rest_sse_and_cli_against_mock_hub(capsys: Any) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_multiline_input_history_paste_and_cursor() -> None:
+    from agyd.input_buf import MultiLineInput
+
+    buf = MultiLineInput()
+    buf.insert_text("第一行")
+    buf.insert_newline()
+    buf.insert_text("第二行abc")
+    assert buf.text == "第一行\n第二行abc"
+    assert (buf.row, buf.col) == (1, 6)
+
+    # Cursor movement across lines & backspace merge
+    buf.move_left()
+    buf.move_left()
+    buf.move_up()
+    assert buf.row == 0 and buf.col == 3
+    buf.move_down()
+    buf.move_home()
+    buf.backspace()
+    assert buf.text == "第一行第二行abc"
+    assert buf.row == 0 and buf.col == 3
+
+    # Trailing backslash newline continuation
+    buf.clear()
+    buf.insert_text("hello\\")
+    assert buf.trailing_backslash_continue() is True
+    buf.insert_text("world")
+    assert buf.text == "hello\nworld"
+
+    # Multi-line bracketed paste preserves newlines
+    buf.clear()
+    buf.insert_text("a\nb\nc")
+    assert buf.lines == ["a", "b", "c"]
+    vis, crow, ccol, start_r = buf.visible_slice(20, max_rows=5)
+    assert vis == ["a", "b", "c"] and crow == 2 and ccol == 1 and start_r == 0
+
+    # History recall when on top line
+    buf.record_history("first cmd")
+    buf.record_history("second cmd")
+    buf.clear()
+    buf.move_up()
+    assert buf.text == "second cmd"
+    buf.move_up()
+    assert buf.text == "first cmd"
+    buf.move_down()
+    assert buf.text == "second cmd"
+
+
+def test_project_grouping_folder_creation_and_themes(tmp_path: Path) -> None:
+    from agyd.projects import OTHER_GROUP_ID, PINNED_GROUP_ID, build_sidebar_rows, create_local_project, scan_local_projects
+    from agyd.theme import THEMES, normalize_theme_name
+
+    # Theme normalization matches Keith's Neovim colorschemes
+    assert normalize_theme_name("tokyonight-storm") == "tokyonight-night"
+    assert normalize_theme_name("catppuccin-mocha") == "catppuccin"
+    assert normalize_theme_name("kanagawa-wave") == "kanagawa"
+    assert len(THEMES) >= 6
+
+    # Local project creation (including create_dir=True) and deduplication
+    proj_dir = tmp_path / "projects"
+    folder = tmp_path / "new-app"
+    created = create_local_project(str(folder), name="new-app", create_dir=True, projects_dir=proj_dir)
+    assert created["ok"] is True and created["created"] is True
+    assert folder.is_dir()
+    pid = created["project"]["id"]
+    dup = create_local_project(str(folder), projects_dir=proj_dir)
+    assert dup["created"] is False and dup["project"]["id"] == pid
+
+    scanned = scan_local_projects(proj_dir)
+    assert any(p["id"] == pid and p["workspace_path"] == str(folder.resolve()) for p in scanned)
+
+    # Sidebar tree groups: Pinned -> Workspace Folders -> Other/Automations
+    convs = [
+        {"id": "c-pin", "title": "Pinned Task", "project_id": pid, "workspace_label": "new-app", "pinned": True, "updated_at": "2026-12-25T01:00:00Z"},
+        {"id": "c-app", "title": "App Work", "project_id": pid, "workspace_label": "new-app", "pinned": False, "is_running": True, "updated_at": "2026-12-25T02:00:00Z"},
+        {"id": "c-auto", "title": "Cron Patrol", "project_id": "outside-of-project", "workspace_label": "Outside of Project", "pinned": False, "updated_at": "2026-12-25T00:30:00Z"},
+    ]
+    rows = build_sidebar_rows(convs, scanned, collapsed_groups={OTHER_GROUP_ID})
+    group_ids = [r["group_id"] for r in rows if r["kind"] == "group"]
+    assert group_ids == [PINNED_GROUP_ID, pid, OTHER_GROUP_ID]
+    visible_conv_ids = [r["conv"]["id"] for r in rows if r["kind"] == "conv"]
+    assert "c-pin" in visible_conv_ids and "c-app" in visible_conv_ids and "c-auto" not in visible_conv_ids
+
+
+def test_running_queue_send_now_and_approval_interception() -> None:
+    from agyd.tui import AgydTUI
+    from agyd.tui_actions import action_send_now, execute_command_or_send
+
+    sent: list[tuple[str, bool]] = []
+    resolved: list[tuple[str, str, bool]] = []
+
+    class DummyClient:
+        config = AgydConfig()
+
+        def resolve_approval(self, aid: str, *, decision: str, reason: str = "", always_allow_tool: bool = False) -> dict[str, Any]:
+            resolved.append((aid, decision, always_allow_tool))
+            return {"ok": True}
+
+    app = AgydTUI(DummyClient())  # type: ignore[arg-type]
+    app.active_id = "conv-1"
+    app.is_running = True
+    app._async_send = lambda text, *, immediate=False: sent.append((text, immediate))  # type: ignore[method-assign]
+
+    # 1) When running, normal submit queues message instead of firing blindly
+    execute_command_or_send(app, None, "下一轮做这个")  # type: ignore[arg-type]
+    assert app.queued_messages == ["下一轮做这个"]
+    assert sent == []
+
+    # 2) Clicking [立即发送] / Ctrl-G immediately dispatches the queued message
+    action_send_now(app)
+    assert app.queued_messages == []
+    assert sent == [("下一轮做这个", True)]
+
+    # 3) Typing 'Y' while approval pending intercepts as Allow instead of sending chat text 'Y'!
+    app.pending_approvals = [{"id": "apr_99", "tool_name": "run_command", "summary": "pytest"}]
+    execute_command_or_send(app, None, "Y")  # type: ignore[arg-type]
+    assert resolved == [("apr_99", "allow", False)]
+    assert app.pending_approvals == []
+    assert len(sent) == 1
+
+
+def test_live_tools_role_renders_in_chat_lines() -> None:
+    msgs = [
+        {
+            "role": "tools",
+            "step_index": 7,
+            "tools": ["read_file", "run_command"],
+            "tool_count": 2,
+            "tool_details": [{"name": "run_command", "summary": "pytest"}],
+            "thinking": "Analyzing root cause before applying patch.",
+            "artifacts": [{"filename": "plan.md", "request_feedback": True}],
+            "time_label": "进行中",
+        }
+    ]
+    collapsed = render_chat_lines(msgs, width=70, show_thoughts=False)
+    assert any(tag == "thought_toggle:tools:7" for tag, _ in collapsed)
+    assert "Analyzing root cause" not in "\n".join(txt for _, txt in collapsed)
+
+    expanded = render_chat_lines(msgs, width=70, show_thoughts=False, expanded_thoughts={"tools:7"})
+    joined = "\n".join(txt for _, txt in expanded)
+    assert "进行中" in joined and "run_command" in joined and "plan.md" in joined
+    assert "Analyzing root cause" in joined
+

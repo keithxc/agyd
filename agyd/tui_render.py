@@ -1,4 +1,4 @@
-"""Screen layout and Curses viewport rendering for AgydTUI."""
+"""Neovim-styled Curses layout, TokyoNight Lualine statusline, Desktop project tree & mouse hit-zones."""
 
 from __future__ import annotations
 
@@ -8,179 +8,528 @@ from typing import Any
 
 from . import __version__
 from .formatters import display_width, render_chat_lines, truncate_width
+from .theme import (
+    P_ACCENT,
+    P_ACTIVE_ROW,
+    P_AMBER,
+    P_BORDER,
+    P_BORDER_FOCUS,
+    P_BTN_ALLOW,
+    P_BTN_ALWAYS,
+    P_BTN_DENY,
+    P_BTN_WARN,
+    P_CODE,
+    P_CYAN,
+    P_FOLDER,
+    P_GREEN,
+    P_MODE_APPROVAL,
+    P_MODE_INSERT,
+    P_MODE_RUNNING,
+    P_MODE_SIDEBAR,
+    P_MUTED,
+    P_NORMAL,
+    P_PURPLE,
+    P_RED,
+    P_SEL_ROW,
+    P_STATUS_MID,
+    P_STATUS_SUB,
+)
 from .tui_popups import _safe_addstr
 
 
-def init_colors() -> None:
-    curses.start_color()
-    curses.use_default_colors()
-    curses.init_pair(1, curses.COLOR_WHITE, -1)
-    curses.init_pair(2, curses.COLOR_CYAN, -1)      # accent / headers
-    curses.init_pair(3, curses.COLOR_GREEN, -1)     # running / additions
-    curses.init_pair(4, curses.COLOR_WHITE, -1)     # muted (with A_DIM)
-    curses.init_pair(5, curses.COLOR_RED, -1)       # error / deletions / warn
-    curses.init_pair(6, curses.COLOR_YELLOW, -1)    # approval / code / highlights
+def _add_hit(app: Any, y: int, x1: int, x2: int, action: str, payload: Any = None) -> None:
+    app.hit_zones.append((y, x1, x2, action, payload))
 
 
 def render_tui(stdscr: curses.window, app: Any) -> None:
     stdscr.erase()
+    app.hit_zones = []
     h, w = stdscr.getmaxyx()
-    if h < 10 or w < 44:
-        _safe_addstr(stdscr, 0, 0, "终端窗口过小，请拉大尺寸 (≥44x10)")
+    if h < 12 or w < 52:
+        _safe_addstr(stdscr, 0, 0, "终端窗口过小，请拉大尺寸 (≥52×12)")
         stdscr.refresh()
         return
 
-    # 1) Top status bar
+    # ── 1) Top Bar (Neovim bufferline/tabline style with clickable action pills) ──
     conn_dot = "●" if app.bridge.get("can_send") else "○"
+    conn_attr = curses.color_pair(P_GREEN if app.bridge.get("can_send") else P_RED) | curses.A_BOLD
     title = str(app.detail.get("title") or "未选择对话")
-    status_txt = (
-        f" ⚠ {len(app.pending_approvals)} 待确认(Ctrl-Y)"
-        if app.pending_approvals
-        else (f" ⚡ {app.active_tool or '运行中…'}" if app.is_running else "")
-    )
-    top_left = f" agyd v{__version__} │ {conn_dot} {app.client.config.base_url} │ {title}{status_txt}"
-    top_right = "Tab切栏 ^N新建 ^D Diff ^A文档 ^O模型 ^Y审批 ^Q退 "
-    _safe_addstr(stdscr, 0, 0, " " * w, curses.A_REVERSE)
-    _safe_addstr(
-        stdscr,
-        0,
-        0,
-        truncate_width(top_left, max(12, w - display_width(top_right) - 1)),
-        curses.A_REVERSE | curses.A_BOLD,
-    )
-    if w > display_width(top_right) + 20:
-        _safe_addstr(stdscr, 0, w - display_width(top_right), top_right, curses.A_REVERSE)
+    ws_lbl = str(app.detail.get("workspace_label") or "")
+    ws_part = f" ◈ {ws_lbl} │" if ws_lbl else ""
 
-    sidebar_w = 28 if (app.show_sidebar and w >= 88) else 0
-    chat_x = sidebar_w + (1 if sidebar_w else 0)
-    chat_w = w - chat_x
+    _safe_addstr(stdscr, 0, 0, " " * w, curses.color_pair(P_STATUS_MID))
+    _safe_addstr(stdscr, 0, 1, conn_dot, conn_attr)
+
+    apr_mode_lbl = "审批:终端" if app.mobile_approval_enabled else "审批:桌面"
+    thought_lbl = "思考:开" if app.show_thoughts else "思考:关"
+    top_pills = [
+        ("+项目", "add_project", P_FOLDER),
+        ("+对话", "new_conv", P_CYAN),
+        ("Diff", "diff", P_ACCENT),
+        ("文档", "artifacts", P_ACCENT),
+        ("模型", "model", P_ACCENT),
+        (thought_lbl, "toggle_thoughts", P_PURPLE if app.show_thoughts else P_MUTED),
+        (apr_mode_lbl, "toggle_approval_mode", P_AMBER if app.mobile_approval_enabled else P_MUTED),
+        ("主题", "theme", P_PURPLE),
+    ]
+    pills_w = sum(display_width(f"[{lbl}] ") for lbl, _, _ in top_pills) + 1
+    left_max = max(12, w - pills_w - 4)
+    left_txt = truncate_width(f"{ws_part} {title}", left_max)
+    _safe_addstr(stdscr, 0, 3, left_txt, curses.color_pair(P_STATUS_MID) | curses.A_BOLD)
+
+    if w >= pills_w + 18:
+        px = w - pills_w
+        for lbl, act, pair in top_pills:
+            pill = f"[{lbl}]"
+            pw = display_width(pill)
+            _safe_addstr(stdscr, 0, px, pill, curses.color_pair(pair) | curses.A_BOLD)
+            _add_hit(app, 0, px, px + pw - 1, act, None)
+            px += pw + 1
+
+    # ── Compute dynamic bottom docks height ──
     has_approval = bool(app.pending_approvals)
-    dock_h = 4 + (2 if has_approval else 0)
+    has_queue = bool(app.queued_messages)
+    has_ask = bool(app.active_question and not app.active_question.get("answered") and app.active_question.get("questions"))
+    has_plan_fb = bool(app.pending_feedback_artifact)
+    has_hint_strip = (not has_approval) and (has_ask or has_plan_fb)
+
+    input_vis_rows = max(1, min(5, len(app.input_buf.lines)))
+    # Bottom layout: Lualine (1) + Input lines (input_vis_rows) + Input header divider (1)
+    # + Queue strip (1 if has_queue) + Approval card (3 if has_approval) + Hint strip (1 if has_hint_strip)
+    dock_h = (
+        1
+        + input_vis_rows
+        + 1
+        + (1 if has_queue else 0)
+        + (3 if has_approval else 0)
+        + (1 if has_hint_strip else 0)
+    )
     body_top = 1
-    body_bot = h - dock_h
+    body_bot = max(body_top + 3, h - dock_h)
 
-    # 2) Left sidebar
+    sidebar_w = 32 if (app.show_sidebar and w >= 88) else (26 if (app.show_sidebar and w >= 70) else 0)
+    chat_x = sidebar_w + (1 if sidebar_w else 0)
+    chat_w = max(20, w - chat_x)
+    app.layout_info = {
+        "sidebar_w": sidebar_w,
+        "chat_x": chat_x,
+        "body_top": body_top,
+        "body_bot": body_bot,
+    }
+
+    # ── 2) Left Sidebar (Snacks Explorer / Antigravity Desktop Folder-Grouped Tree) ──
     if sidebar_w:
-        s_hdr = " 会话列表 [↑↓/Enter/n/p/x] " if app.focus == "sidebar" else " 会话列表 (Tab 聚焦) "
-        _safe_addstr(stdscr, body_top, 0, truncate_width(s_hdr, sidebar_w), curses.color_pair(2) | curses.A_BOLD)
+        sep_pair = P_BORDER_FOCUS if app.focus == "sidebar" else P_BORDER
         for ry in range(body_top, body_bot):
-            _safe_addstr(stdscr, ry, sidebar_w, "│", curses.color_pair(4) | curses.A_DIM)
-        vis_rows = max(1, body_bot - body_top - 1)
-        start_i = max(0, app.sidebar_idx - vis_rows + 1)
-        for idx_row in range(vis_rows):
-            ci = start_i + idx_row
-            if ci >= len(app.conversations):
-                break
-            conv = app.conversations[ci]
-            prefix = (
-                "!"
-                if (conv.get("pending_approval_count") or 0) > 0
-                else ("●" if conv.get("is_running") else ("★" if conv.get("pinned") else " "))
-            )
-            label = f"{prefix} {conv.get('title') or conv.get('id', '')[:8]}"
-            is_cur = conv.get("id") == app.active_id
-            is_sel = ci == app.sidebar_idx and app.focus == "sidebar"
-            attr = curses.A_NORMAL
-            if is_sel:
-                attr = curses.color_pair(2) | curses.A_REVERSE | curses.A_BOLD
-            elif is_cur:
-                attr = curses.color_pair(2) | curses.A_BOLD
-            elif prefix == "!":
-                attr = curses.color_pair(6) | curses.A_BOLD
-            elif prefix == "●":
-                attr = curses.color_pair(3)
-            _safe_addstr(stdscr, body_top + 1 + idx_row, 0, truncate_width(label, sidebar_w - 1), attr)
+            _safe_addstr(stdscr, ry, sidebar_w, "│", curses.color_pair(sep_pair))
 
-    # 3) Live Steps Strip
+        # Sidebar header with clickable [+项目] and [↻]
+        hdr_title = " ◈ 项目与会话" + (" [含归档]" if app.include_archived else "")
+        btn_add = "[+项目]"
+        btn_ref = "[↻]"
+        right_btns_w = display_width(btn_add) + 1 + display_width(btn_ref) + 1
+        _safe_addstr(
+            stdscr,
+            body_top,
+            0,
+            truncate_width(hdr_title, max(6, sidebar_w - right_btns_w - 1)),
+            curses.color_pair(P_FOLDER if app.focus == "sidebar" else P_CYAN) | curses.A_BOLD,
+        )
+        bx_ref = sidebar_w - display_width(btn_ref) - 1
+        bx_add = bx_ref - display_width(btn_add) - 1
+        if bx_add > 6:
+            _safe_addstr(stdscr, body_top, bx_add, btn_add, curses.color_pair(P_GREEN) | curses.A_BOLD)
+            _add_hit(app, body_top, bx_add, bx_add + display_width(btn_add) - 1, "add_project", None)
+        if bx_ref > 4:
+            _safe_addstr(stdscr, body_top, bx_ref, btn_ref, curses.color_pair(P_MUTED))
+            _add_hit(app, body_top, bx_ref, bx_ref + display_width(btn_ref) - 1, "refresh_list", None)
+
+        tree_top = body_top + 1
+        if app.sidebar_filter:
+            f_txt = f" / {app.sidebar_filter}"
+            _safe_addstr(stdscr, tree_top, 0, truncate_width(f_txt, sidebar_w - 4), curses.color_pair(P_AMBER) | curses.A_BOLD)
+            _safe_addstr(stdscr, tree_top, sidebar_w - 3, "[✕]", curses.color_pair(P_RED))
+            _add_hit(app, tree_top, sidebar_w - 3, sidebar_w - 1, "clear_filter", None)
+            tree_top += 1
+
+        vis_rows = max(1, body_bot - tree_top)
+        total_rows = len(app.sidebar_rows)
+        if total_rows:
+            app.sidebar_idx = max(0, min(app.sidebar_idx, total_rows - 1))
+            if app.sidebar_idx < app.sidebar_scroll:
+                app.sidebar_scroll = app.sidebar_idx
+            elif app.sidebar_idx >= app.sidebar_scroll + vis_rows:
+                app.sidebar_scroll = app.sidebar_idx - vis_rows + 1
+            app.sidebar_scroll = max(0, min(app.sidebar_scroll, max(0, total_rows - vis_rows)))
+        else:
+            app.sidebar_idx = 0
+            app.sidebar_scroll = 0
+            _safe_addstr(stdscr, tree_top + 1, 1, "暂无匹配会话", curses.color_pair(P_MUTED))
+
+        for idx_row in range(vis_rows):
+            ri = app.sidebar_scroll + idx_row
+            if ri >= total_rows:
+                break
+            row_y = tree_top + idx_row
+            item = app.sidebar_rows[ri]
+            is_sel = (ri == app.sidebar_idx) and (app.focus == "sidebar")
+
+            if item["kind"] == "group":
+                arrow = "▸" if item["collapsed"] else "▾"
+                icon = item.get("icon") or "◈"
+                cnt = int(item.get("count") or 0)
+                badge = f"({cnt})" if cnt else ""
+                if item.get("pending_count"):
+                    badge = f"!{item['pending_count']} {badge}".strip()
+                elif item.get("running_count"):
+                    badge = f"●{item['running_count']} {badge}".strip()
+                can_new = bool(item.get("can_new"))
+                new_btn = "[+]" if can_new else ""
+                max_lbl = sidebar_w - (display_width(new_btn) + 2 if can_new else 1)
+                raw_lbl = f" {arrow} {icon} {item['label']} {badge}".rstrip()
+                line_txt = truncate_width(raw_lbl, max_lbl)
+                pad_len = max(0, sidebar_w - display_width(line_txt) - (display_width(new_btn) + 1 if can_new else 0))
+
+                if is_sel:
+                    attr = curses.color_pair(P_SEL_ROW) | curses.A_BOLD
+                elif item.get("pending_count"):
+                    attr = curses.color_pair(P_AMBER) | curses.A_BOLD
+                else:
+                    attr = curses.color_pair(P_FOLDER) | curses.A_BOLD
+                _safe_addstr(stdscr, row_y, 0, line_txt + (" " * pad_len), attr)
+                if can_new:
+                    nx = sidebar_w - display_width(new_btn) - 1
+                    _safe_addstr(stdscr, row_y, nx, new_btn, curses.color_pair(P_GREEN) | curses.A_BOLD)
+                    _add_hit(app, row_y, nx, nx + display_width(new_btn) - 1, "new_conv_in_project", item.get("project_id", ""))
+                    _add_hit(app, row_y, 0, nx - 1, "toggle_group", (ri, item["group_id"]))
+                else:
+                    _add_hit(app, row_y, 0, sidebar_w - 1, "toggle_group", (ri, item["group_id"]))
+            else:
+                conv = item["conv"]
+                cid = str(conv.get("id") or "")
+                apr = int(conv.get("pending_approval_count") or 0)
+                prefix = "!" if apr > 0 else ("●" if conv.get("is_running") else ("★" if conv.get("pinned") else "·"))
+                ws_tag = f"[{conv.get('workspace_label')}] " if (item.get("group_id") == "__pinned__" and conv.get("workspace_label")) else ""
+                raw_lbl = f"   {prefix} {ws_tag}{conv.get('title') or cid[:8]}"
+                line_txt = truncate_width(raw_lbl, sidebar_w - 1)
+                padded = line_txt + " " * max(0, sidebar_w - 1 - display_width(line_txt))
+                is_cur = cid == app.active_id
+
+                if is_sel:
+                    attr = curses.color_pair(P_SEL_ROW) | curses.A_BOLD
+                elif is_cur:
+                    attr = curses.color_pair(P_ACTIVE_ROW) | curses.A_BOLD
+                elif apr > 0:
+                    attr = curses.color_pair(P_AMBER) | curses.A_BOLD
+                elif conv.get("is_running"):
+                    attr = curses.color_pair(P_GREEN)
+                else:
+                    attr = curses.color_pair(P_NORMAL)
+                _safe_addstr(stdscr, row_y, 0, padded, attr)
+                _add_hit(app, row_y, 0, sidebar_w - 1, "select_conv", (ri, cid))
+
+    # ── 3) Interactive Expandable TODO Checklist Widget ──
     chat_top = body_top
     if app.steps:
         done_n = sum(1 for s in app.steps if s.get("status") == "done")
         cur_s = next((s.get("title") for s in app.steps if s.get("status") == "in_progress"), "")
-        bar = f" ☑ 清单 {done_n}/{len(app.steps)}" + (f" · {cur_s}" if cur_s else " · 全部完成")
-        _safe_addstr(stdscr, chat_top, chat_x, truncate_width(bar, chat_w - 1), curses.color_pair(3) | curses.A_BOLD)
-        chat_top += 1
+        todo_open = bool(app.show_todo_expanded) and (body_bot - chat_top >= 8)
+        if not todo_open:
+            bar = f" ▸ ☑ TODO {done_n}/{len(app.steps)}" + (f" · ◌ {cur_s}" if cur_s else " · ✓ 全部完成")
+            toggle_lbl = " [展开 ^T]"
+            max_bar = max(10, chat_w - display_width(toggle_lbl) - 2)
+            _safe_addstr(stdscr, chat_top, chat_x, truncate_width(bar, max_bar), curses.color_pair(P_GREEN) | curses.A_BOLD)
+            tx = max(chat_x + 2, w - display_width(toggle_lbl) - 1)
+            _safe_addstr(stdscr, chat_top, tx, toggle_lbl, curses.color_pair(P_MUTED))
+            _add_hit(app, chat_top, chat_x, w - 1, "toggle_todo", None)
+            chat_top += 1
+        else:
+            max_items = min(len(app.steps), max(2, min(7, (body_bot - chat_top) // 2 - 2)))
+            hdr = f" ╭─ ▾ ☑ 任务清单 ({done_n}/{len(app.steps)}) "
+            close_lbl = " [收起 ^T] ─╮"
+            fill = "─" * max(1, chat_w - display_width(hdr) - display_width(close_lbl) - 1)
+            _safe_addstr(stdscr, chat_top, chat_x, hdr + fill + close_lbl, curses.color_pair(P_GREEN) | curses.A_BOLD)
+            _add_hit(app, chat_top, chat_x, w - 1, "toggle_todo", None)
+            chat_top += 1
+            for s in app.steps[:max_items]:
+                st = str(s.get("status") or "pending")
+                stitle = str(s.get("title") or "")
+                if st == "done":
+                    icon, pair, suffix = "✓", P_GREEN, ""
+                    txt_attr = curses.color_pair(P_MUTED)
+                elif st == "in_progress":
+                    icon, pair, suffix = "◌", P_CYAN, "  ← 进行中"
+                    txt_attr = curses.color_pair(P_CYAN) | curses.A_BOLD
+                elif st == "failed":
+                    icon, pair, suffix = "✖", P_RED, "  ← 失败"
+                    txt_attr = curses.color_pair(P_RED) | curses.A_BOLD
+                elif st == "skipped":
+                    icon, pair, suffix = "⊘", P_MUTED, "  (跳过)"
+                    txt_attr = curses.color_pair(P_MUTED)
+                else:
+                    icon, pair, suffix = "○", P_MUTED, ""
+                    txt_attr = curses.color_pair(P_NORMAL)
+                _safe_addstr(stdscr, chat_top, chat_x, " │ ", curses.color_pair(P_BORDER_FOCUS))
+                _safe_addstr(stdscr, chat_top, chat_x + 3, f"{icon} ", curses.color_pair(pair) | curses.A_BOLD)
+                _safe_addstr(stdscr, chat_top, chat_x + 5, truncate_width(stitle + suffix, max(8, chat_w - 8)), txt_attr)
+                _safe_addstr(stdscr, chat_top, w - 2, "│", curses.color_pair(P_BORDER_FOCUS))
+                chat_top += 1
+            if len(app.steps) > max_items:
+                more_s = f" │   … 还有 {len(app.steps) - max_items} 项任务"
+                _safe_addstr(stdscr, chat_top, chat_x, truncate_width(more_s, chat_w - 2), curses.color_pair(P_MUTED))
+                _safe_addstr(stdscr, chat_top, w - 2, "│", curses.color_pair(P_BORDER_FOCUS))
+                chat_top += 1
+            _safe_addstr(stdscr, chat_top, chat_x, " ╰" + "─" * max(2, chat_w - 4) + "╯", curses.color_pair(P_BORDER_FOCUS))
+            chat_top += 1
 
-    # 4) Chat viewport
-    lines = render_chat_lines(app.messages, chat_w, show_thoughts=app.show_thoughts)
+    # ── 4) Chat Viewport ──
+    lines: list[tuple[str, str]] = []
+    if app.has_more:
+        lines.append(("load_more", "  [↑ 点击此处或输入 /more 加载更早历史消息]"))
+    lines.extend(
+        render_chat_lines(
+            app.messages,
+            chat_w,
+            show_thoughts=app.show_thoughts,
+            expanded_thoughts=app.expanded_thoughts,
+        )
+    )
     if app.is_running:
         lines.append(("running", f"  ◌ AGY 正在{('调用 ' + app.active_tool) if app.active_tool else '思考'}…"))
     if not lines:
-        lines = [("muted", "  暂无消息，直接在下方输入指令或按 Ctrl-N 新建桌面对话。")]
+        lines = [("muted", "  暂无消息，在下方输入指令，或点击左侧项目 [+] 新建桌面对话。")]
 
     vis_h = max(1, body_bot - chat_top)
     max_scroll = max(0, len(lines) - vis_h)
+    app.chat_max_scroll = max_scroll
     if app.pin_bottom:
         app.chat_scroll = max_scroll
     else:
         app.chat_scroll = max(0, min(app.chat_scroll, max_scroll))
 
     tag_attrs = {
-        "user_hdr": curses.color_pair(2) | curses.A_BOLD,
-        "user_body": curses.A_BOLD,
-        "agy_hdr": curses.color_pair(3) | curses.A_BOLD,
-        "heading": curses.color_pair(2) | curses.A_BOLD,
-        "code_bar": curses.color_pair(6) | curses.A_DIM,
-        "code": curses.color_pair(6),
-        "accent": curses.color_pair(2),
-        "warn": curses.color_pair(6) | curses.A_BOLD,
-        "error": curses.color_pair(5) | curses.A_BOLD,
-        "running": curses.color_pair(3),
-        "muted": curses.color_pair(4) | curses.A_DIM,
-        "body": curses.A_NORMAL,
+        "user_hdr": curses.color_pair(P_ACCENT) | curses.A_BOLD,
+        "user_body": curses.color_pair(P_NORMAL) | curses.A_BOLD,
+        "agy_hdr": curses.color_pair(P_GREEN) | curses.A_BOLD,
+        "heading": curses.color_pair(P_CYAN) | curses.A_BOLD,
+        "code_bar": curses.color_pair(P_BORDER_FOCUS),
+        "code": curses.color_pair(P_CODE),
+        "accent": curses.color_pair(P_CYAN),
+        "artifact": curses.color_pair(P_PURPLE) | curses.A_BOLD,
+        "ask_card": curses.color_pair(P_AMBER) | curses.A_BOLD,
+        "load_more": curses.color_pair(P_ACCENT) | curses.A_BOLD,
+        "warn": curses.color_pair(P_AMBER) | curses.A_BOLD,
+        "error": curses.color_pair(P_RED) | curses.A_BOLD,
+        "running": curses.color_pair(P_GREEN) | curses.A_BOLD,
+        "thought_body": curses.color_pair(P_MUTED),
+        "muted": curses.color_pair(P_MUTED),
+        "body": curses.color_pair(P_NORMAL),
     }
     for i in range(vis_h):
         li = app.chat_scroll + i
         if li >= len(lines):
             break
         tag, txt = lines[li]
-        _safe_addstr(stdscr, chat_top + i, chat_x, txt, tag_attrs.get(tag, curses.A_NORMAL))
+        ry = chat_top + i
+        if tag.startswith("thought_toggle:"):
+            mkey = tag.split(":", 1)[1]
+            attr = curses.color_pair(P_PURPLE) | curses.A_BOLD
+            _safe_addstr(stdscr, ry, chat_x, txt, attr)
+            _add_hit(app, ry, chat_x, w - 1, "toggle_thought_item", mkey)
+        else:
+            _safe_addstr(stdscr, ry, chat_x, txt, tag_attrs.get(tag, curses.color_pair(P_NORMAL)))
+            if tag == "load_more":
+                _add_hit(app, ry, chat_x, w - 1, "load_older", None)
+            elif tag == "artifact":
+                _add_hit(app, ry, chat_x, w - 1, "artifacts", None)
+            elif tag == "ask_card":
+                _add_hit(app, ry, chat_x, w - 1, "open_question", None)
 
-    # 5) Approval Dock + Input Box
+    # ── 5) Interactive Docks (Approval Card / Plan-Question Hint / Running Queue Strip) ──
     dock_y = body_bot
+
     if has_approval:
         apr = app.pending_approvals[0]
-        banner = f" ⚠ 待确认 [{apr.get('tool_name')}] {apr.get('summary', '')}  — 按 Ctrl-Y 允许/拒绝 "
-        _safe_addstr(stdscr, dock_y, 0, " " * w, curses.color_pair(6) | curses.A_REVERSE)
+        total_aprs = len(app.pending_approvals)
+        q_lbl = f" 1/{total_aprs}" if total_aprs > 1 else ""
+        exp = apr.get("expires_in_sec")
+        exp_lbl = f" · 剩余 {exp}s" if exp else ""
+        hdr = f"╭─ ⚠ 待确认{q_lbl} [{apr.get('tool_name', 'tool')}]{exp_lbl} "
         _safe_addstr(
             stdscr,
             dock_y,
             0,
-            truncate_width(banner, w - 1),
-            curses.color_pair(6) | curses.A_REVERSE | curses.A_BOLD,
+            hdr + "─" * max(1, w - display_width(hdr) - 1) + "╮",
+            curses.color_pair(P_AMBER) | curses.A_BOLD,
         )
-        dock_y += 2
+        preview = str(apr.get("command_preview") or apr.get("file_path") or apr.get("summary") or "")
+        body_ln = f"│ {apr.get('summary', '')}" + (f"  —  {preview}" if preview and preview != apr.get("summary") else "")
+        _safe_addstr(stdscr, dock_y + 1, 0, truncate_width(body_ln, w - 2), curses.color_pair(P_CYAN))
+        _safe_addstr(stdscr, dock_y + 1, w - 1, "│", curses.color_pair(P_AMBER))
 
-    border_attr = curses.color_pair(2) if app.focus == "input" else curses.color_pair(4) | curses.A_DIM
-    _safe_addstr(stdscr, dock_y, 0, "─" * w, border_attr)
+        _safe_addstr(stdscr, dock_y + 2, 0, "╰─ ", curses.color_pair(P_AMBER))
+        bx = 3
+        apr_btns = [
+            (" ✓ 允许 (y) ", "apr_allow", P_BTN_ALLOW),
+            (" ✓ 同类放行 (a) ", "apr_always", P_BTN_ALWAYS),
+            (" ✕ 拒绝 (n) ", "apr_deny", P_BTN_DENY),
+            (" ✎ 附原因 (r) ", "apr_reason", P_BTN_WARN),
+            (" 详情 (^Y) ", "apr_modal", P_STATUS_SUB),
+        ]
+        for blbl, bact, bpair in apr_btns:
+            bw = display_width(blbl)
+            if bx + bw < w - 2:
+                _safe_addstr(stdscr, dock_y + 2, bx, blbl, curses.color_pair(bpair) | curses.A_BOLD)
+                _add_hit(app, dock_y + 2, bx, bx + bw - 1, bact, None)
+                bx += bw + 1
+        if bx < w - 1:
+            _safe_addstr(stdscr, dock_y + 2, bx, "─" * max(0, w - bx - 1) + "╯", curses.color_pair(P_AMBER))
+        dock_y += 3
+
+    elif has_hint_strip:
+        if has_ask:
+            txt = " ❓ AGY 正在等待你的选择题回复  "
+            btn = " [ 打开选择题 (^Y) ] "
+            _safe_addstr(stdscr, dock_y, 0, txt, curses.color_pair(P_AMBER) | curses.A_BOLD)
+            bx = display_width(txt)
+            _safe_addstr(stdscr, dock_y, bx, btn, curses.color_pair(P_BTN_WARN) | curses.A_BOLD)
+            _add_hit(app, dock_y, bx, bx + display_width(btn) - 1, "open_question", None)
+        else:
+            fname = str((app.pending_feedback_artifact or {}).get("filename") or "计划书")
+            txt = f" 📄 {fname} 等待审阅批准  "
+            btn = " [ 预览并批准 (^A) ] "
+            _safe_addstr(stdscr, dock_y, 0, txt, curses.color_pair(P_PURPLE) | curses.A_BOLD)
+            bx = display_width(txt)
+            _safe_addstr(stdscr, dock_y, bx, btn, curses.color_pair(P_BTN_ALWAYS) | curses.A_BOLD)
+            _add_hit(app, dock_y, bx, bx + display_width(btn) - 1, "artifacts", None)
+        dock_y += 1
+
+    if has_queue:
+        q_first = app.queued_messages[0].replace("\n", " ↵ ")
+        q_btns = [
+            (" ⚡ 立即发送 (^G) ", "queue_send_now", P_BTN_WARN),
+            (" ✎ 编辑 ", "queue_edit", P_STATUS_SUB),
+            (" ✕ 取消 ", "queue_cancel", P_BTN_DENY),
+        ]
+        q_btns_w = sum(display_width(b[0]) + 1 for b in q_btns)
+        q_prefix = f" ⏳ 待发送({len(app.queued_messages)}): "
+        q_prev = truncate_width(q_first, max(8, w - display_width(q_prefix) - q_btns_w - 2))
+        _safe_addstr(stdscr, dock_y, 0, q_prefix, curses.color_pair(P_AMBER) | curses.A_BOLD)
+        _safe_addstr(stdscr, dock_y, display_width(q_prefix), q_prev, curses.color_pair(P_NORMAL))
+        bx = max(display_width(q_prefix) + display_width(q_prev) + 1, w - q_btns_w)
+        for blbl, bact, bpair in q_btns:
+            bw = display_width(blbl)
+            if bx + bw < w:
+                _safe_addstr(stdscr, dock_y, bx, blbl, curses.color_pair(bpair) | curses.A_BOLD)
+                _add_hit(app, dock_y, bx, bx + bw - 1, bact, None)
+                bx += bw + 1
+        dock_y += 1
+
+    # ── 6) Multi-line Input Box ──
+    border_pair = P_BORDER_FOCUS if app.focus == "input" else P_BORDER
     model_tag = app.selected_model or str(app.detail.get("model_short") or "默认模型")
-    prompt_prefix = f"[{model_tag}] › "
-    raw_input = "".join(app.input_buf)
-    avail_w = max(8, w - display_width(prompt_prefix) - 2)
-    vis_in = raw_input
-    while display_width(vis_in) > avail_w and len(vis_in) > 1:
-        vis_in = vis_in[1:]
-    _safe_addstr(stdscr, dock_y + 1, 0, prompt_prefix, curses.color_pair(2) | curses.A_BOLD)
-    _safe_addstr(stdscr, dock_y + 1, display_width(prompt_prefix), vis_in, curses.A_NORMAL)
+    line_cnt = len(app.input_buf.lines)
+    ln_tag = f" · Ln {app.input_buf.row + 1}/{line_cnt}" if line_cnt > 1 else ""
+    run_hint = " · 运行中: Enter排队 / ^G立即发送" if app.is_running else " · ^J/Shift+Enter换行"
+    in_hdr = f"─── [{model_tag}]{ln_tag}{run_hint} "
+    send_btn = " ⚡ 立即发送 " if app.is_running else " ↵ 发送 "
+    send_pair = P_BTN_WARN if app.is_running else P_MODE_INSERT
+    send_w = display_width(send_btn)
+
+    _safe_addstr(stdscr, dock_y, 0, "─" * w, curses.color_pair(border_pair))
+    _safe_addstr(
+        stdscr,
+        dock_y,
+        0,
+        truncate_width(in_hdr, max(10, w - send_w - 3)),
+        curses.color_pair(P_CYAN if app.focus == "input" else P_MUTED) | curses.A_BOLD,
+    )
+    sb_x = max(1, w - send_w - 1)
+    _safe_addstr(stdscr, dock_y, sb_x, send_btn, curses.color_pair(send_pair) | curses.A_BOLD)
+    _add_hit(app, dock_y, sb_x, sb_x + send_w - 1, "send_now" if app.is_running else "send_input", None)
+    dock_y += 1
+
+    input_top_y = dock_y
+    prompt_prefix = " › "
+    prefix_w = display_width(prompt_prefix)
+    avail_in_w = max(8, w - prefix_w - 2)
+    vis_in_lines, cur_vis_row, cur_vis_col, start_row = app.input_buf.visible_slice(avail_in_w, max_rows=input_vis_rows)
+    app.input_layout = {"top_y": input_top_y, "rows": input_vis_rows, "prefix_w": prefix_w, "start_row": start_row}
+
+    for r_i in range(input_vis_rows):
+        ry = input_top_y + r_i
+        pfx = prompt_prefix if (start_row + r_i) == 0 else " · "
+        _safe_addstr(stdscr, ry, 0, pfx, curses.color_pair(P_ACCENT if app.focus == "input" else P_MUTED) | curses.A_BOLD)
+        txt = vis_in_lines[r_i] if r_i < len(vis_in_lines) else ""
+        if not txt and app.input_buf.is_empty and r_i == 0:
+            ph = "输入指令（^J 或 Shift+Enter 换行，输入 / 呼出命令面板，鼠标点击左侧切会话）"
+            _safe_addstr(stdscr, ry, prefix_w, truncate_width(ph, avail_in_w), curses.color_pair(P_MUTED))
+        else:
+            _safe_addstr(stdscr, ry, prefix_w, txt, curses.color_pair(P_NORMAL))
+        _add_hit(app, ry, 0, w - 1, "focus_input", r_i)
+
+    # ── 7) Lualine-style Global Statusline (row h - 1) ──
+    bar_y = h - 1
+    _safe_addstr(stdscr, bar_y, 0, " " * (w - 1), curses.color_pair(P_STATUS_MID))
+    if has_approval:
+        mode_lbl, mode_pair = " APPROVAL ", P_MODE_APPROVAL
+    elif app.focus == "sidebar":
+        mode_lbl, mode_pair = " SIDEBAR ", P_MODE_SIDEBAR
+    elif app.is_running:
+        mode_lbl, mode_pair = " RUNNING ", P_MODE_RUNNING
+    else:
+        mode_lbl, mode_pair = " INSERT ", P_MODE_INSERT
+
+    x_pos = 0
+    _safe_addstr(stdscr, bar_y, x_pos, mode_lbl, curses.color_pair(mode_pair) | curses.A_BOLD)
+    x_pos += display_width(mode_lbl)
+
+    # Section B: workspace & git diff summary (mirrors Neovim lualine git branch/diff)
+    git_sum = app.detail.get("git_summary") if isinstance(app.detail, dict) else None
+    sec_b = ""
+    if isinstance(git_sum, dict) and git_sum.get("branch"):
+        ins = int(git_sum.get("insertions") or 0)
+        dels = int(git_sum.get("deletions") or 0)
+        delta_s = f" +{ins} -{dels}" if (ins or dels) else ""
+        sec_b = f" ⎇ {git_sum['branch']}{delta_s} "
+    elif ws_lbl:
+        sec_b = f" ◈ {ws_lbl} "
+    if sec_b and x_pos + display_width(sec_b) < w - 24:
+        _safe_addstr(stdscr, bar_y, x_pos, sec_b, curses.color_pair(P_STATUS_SUB) | curses.A_BOLD)
+        x_pos += display_width(sec_b)
+
+    right_pill = f" {app.theme_name} │ v{__version__} "
+    right_w = display_width(right_pill)
 
     now = time.monotonic()
     has_toast = bool(app.toast and now < app.toast_until)
-    bottom_msg = (
-        app.toast
+    mid_msg = (
+        f" {app.toast}"
         if has_toast
-        else "输入文字回车发送 · 输入 / 查看快捷命令 · PgUp/PgDn 翻页 · 实时同步 mm4 桌面与手机 Larum"
+        else " Tab切栏 · ^B隐侧栏 · ^P添项目 · ^N新对话 · ^J换行 · ^G立即发 · ^Q退"
     )
-    _safe_addstr(
-        stdscr,
-        h - 1,
-        0,
-        truncate_width(" " + bottom_msg, w - 1),
-        curses.color_pair(6) if has_toast else curses.color_pair(4) | curses.A_DIM,
-    )
+    mid_max = max(0, w - x_pos - right_w - 2)
+    if mid_max > 4:
+        _safe_addstr(
+            stdscr,
+            bar_y,
+            x_pos,
+            truncate_width(mid_msg, mid_max),
+            curses.color_pair(P_AMBER if has_toast else P_STATUS_MID) | (curses.A_BOLD if has_toast else 0),
+        )
+    if w > right_w + x_pos + 4:
+        rx = w - right_w - 1
+        _safe_addstr(stdscr, bar_y, rx, right_pill, curses.color_pair(P_STATUS_SUB))
+        _add_hit(app, bar_y, rx, rx + right_w - 1, "theme", None)
 
+    # Place hardware cursor accurately in multi-line input box
     if app.focus == "input":
         curses.curs_set(1)
         try:
-            stdscr.move(dock_y + 1, min(w - 1, display_width(prompt_prefix) + display_width(vis_in)))
+            stdscr.move(
+                min(h - 2, input_top_y + cur_vis_row),
+                min(w - 1, prefix_w + cur_vis_col),
+            )
         except curses.error:
             pass
     else:

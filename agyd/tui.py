@@ -1,27 +1,42 @@
-"""Full-screen split-pane Curses TUI synced in real time with mm4 Antigravity Desktop & Larum."""
+"""Full-screen Neovim-styled Curses TUI synced in real time with mm4 Antigravity Desktop & Larum."""
 
 from __future__ import annotations
 
 import curses
 import locale
 import queue
+import sys
 import threading
 import time
-from typing import Any
+import urllib.parse
+from typing import Any, Callable
 
 from .client import AgydAPIError, AgydClient
+from .input_buf import MultiLineInput
+from .projects import OTHER_GROUP_ID, build_sidebar_rows, merge_projects, scan_local_projects
+from .theme import apply_theme, detect_neovim_theme
 from .tui_actions import (
     SLASH_OPTIONS,
+    action_add_project,
     action_approval,
+    action_approval_deny_with_reason,
     action_artifacts,
     action_diff,
+    action_filter_sidebar,
     action_new_conversation,
     action_pick_model,
+    action_pick_theme,
     action_question,
+    action_send_now,
+    action_toggle_approval_mode,
     execute_command_or_send,
+    resolve_pending_approval,
 )
-from .tui_popups import run_picker_modal
-from .tui_render import init_colors, render_tui
+from .tui_popups import LEFT_CLICK, WHEEL_DOWN, WHEEL_UP, run_picker_modal
+from .tui_render import render_tui
+
+_BRACKETED_PASTE_ON = "\x1b[?2004h"
+_BRACKETED_PASTE_OFF = "\x1b[?2004l"
 
 
 class AgydTUI:
@@ -30,11 +45,15 @@ class AgydTUI:
         self.initial_conv_id = initial_conv_id
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.bridge: dict[str, Any] = {}
-        self.projects: list[dict[str, str]] = []
+        self.projects: list[dict[str, Any]] = []
         self.models: list[dict[str, str]] = []
         self.conversations: list[dict[str, Any]] = []
+        self.sidebar_rows: list[dict[str, Any]] = []
+        self.collapsed_groups: set[str] = {OTHER_GROUP_ID}
+        self.sidebar_filter: str = ""
         self.active_id: str = ""
         self.sidebar_idx: int = 0
+        self.sidebar_scroll: int = 0
         self.include_archived = False
 
         self.detail: dict[str, Any] = {}
@@ -43,27 +62,50 @@ class AgydTUI:
         self.artifacts: list[dict[str, Any]] = []
         self.pending_approvals: list[dict[str, Any]] = []
         self.active_question: dict[str, Any] | None = None
+        self.pending_feedback_artifact: dict[str, Any] | None = None
         self.mobile_approval_enabled = True
         self.is_running = False
         self.active_tool = ""
         self.max_step = 0
+        self.min_step = 0
+        self.has_more = False
+        self._loading_older = False
         self.selected_model = client.config.default_model
+        self.theme_name = client.config.theme or detect_neovim_theme()
 
         self.focus = "input"  # "input" | "sidebar"
         self.show_sidebar = True
         self.show_thoughts = False
+        self.expanded_thoughts: set[str] = set()
+        self.show_todo_expanded = False
         self.chat_scroll = 0
+        self.chat_max_scroll = 0
         self.pin_bottom = True
-        self.input_buf: list[str] = []
-        self.input_cursor = 0
+        self.input_buf = MultiLineInput()
+        self.queued_messages: list[str] = []
         self.toast = ""
         self.toast_until = 0.0
+
+        self.hit_zones: list[tuple[int, int, int, str, Any]] = []
+        self.layout_info: dict[str, int] = {}
+        self.input_layout: dict[str, int] = {}
+
+        self._sse_lock = threading.Lock()
         self._sse_stop: threading.Event | None = None
+        self._sse_close: Callable[[], None] | None = None
         self._sse_thread: threading.Thread | None = None
+        self._last_list_refresh = 0.0
         self._running = True
 
+    def _is_loopback_hub(self) -> bool:
+        host = urllib.parse.urlparse(self.client.config.base_url).hostname or ""
+        return host in ("127.0.0.1", "localhost", "::1")
+
     def run(self) -> int:
-        locale.setlocale(locale.LC_ALL, "")
+        try:
+            locale.setlocale(locale.LC_ALL, "")
+        except locale.Error:
+            pass
         try:
             curses.wrapper(self._main)
             return 0
@@ -75,22 +117,44 @@ class AgydTUI:
         self.toast_until = time.monotonic() + seconds
 
     def _stop_sse(self) -> None:
-        if self._sse_stop is not None:
-            self._sse_stop.set()
+        with self._sse_lock:
+            stop = self._sse_stop
+            closer = self._sse_close
             self._sse_stop = None
+            self._sse_close = None
+        if stop is not None:
+            stop.set()
+        if closer is not None:
+            try:
+                closer()
+            except Exception:
+                pass
 
     def _start_sse(self, conv_id: str, after_step: int) -> None:
         self._stop_sse()
         if not conv_id:
             return
         stop = threading.Event()
-        self._sse_stop = stop
+        with self._sse_lock:
+            self._sse_stop = stop
+
+        def _on_open(closer: Callable[[], None]) -> None:
+            with self._sse_lock:
+                if self._sse_stop is stop:
+                    self._sse_close = closer
+                else:
+                    try:
+                        closer()
+                    except Exception:
+                        pass
 
         def _worker() -> None:
             cursor = after_step
             while not stop.is_set():
                 try:
-                    for evt, payload in self.client.stream_events(conv_id, after_step=cursor, stop_event=stop):
+                    for evt, payload in self.client.stream_events(
+                        conv_id, after_step=cursor, stop_event=stop, on_open=_on_open
+                    ):
                         if stop.is_set():
                             break
                         if evt == "delta":
@@ -101,45 +165,98 @@ class AgydTUI:
                 except Exception:
                     if stop.is_set():
                         break
-                    time.sleep(1.5)
+                    time.sleep(1.2)
 
         th = threading.Thread(target=_worker, daemon=True)
         self._sse_thread = th
         th.start()
 
+    def _rebuild_sidebar(self, keep_conv_id: str = "") -> None:
+        prev_selected_cid = keep_conv_id
+        if not prev_selected_cid and 0 <= self.sidebar_idx < len(self.sidebar_rows):
+            cur = self.sidebar_rows[self.sidebar_idx]
+            if cur["kind"] == "conv":
+                prev_selected_cid = str(cur["conv"].get("id") or "")
+        self.sidebar_rows = build_sidebar_rows(
+            self.conversations,
+            self.projects,
+            self.collapsed_groups,
+            filter_text=self.sidebar_filter,
+            active_conv_id=self.active_id,
+        )
+        if prev_selected_cid:
+            for idx, r in enumerate(self.sidebar_rows):
+                if r["kind"] == "conv" and str(r["conv"].get("id") or "") == prev_selected_cid:
+                    self.sidebar_idx = idx
+                    return
+        if self.sidebar_rows:
+            self.sidebar_idx = max(0, min(self.sidebar_idx, len(self.sidebar_rows) - 1))
+        else:
+            self.sidebar_idx = 0
+
     def _async_fetch_list(self, select_id: str = "") -> None:
+        self._last_list_refresh = time.monotonic()
+
         def _job() -> None:
             try:
-                data = self.client.list_conversations(limit=40, include_archived=self.include_archived)
+                data = self.client.list_conversations(limit=100, include_archived=self.include_archived)
                 self.events.put(("list_ok", (data, select_id)))
             except Exception as exc:
                 self.events.put(("toast", f"拉取列表失败: {exc}"))
 
         threading.Thread(target=_job, daemon=True).start()
 
-    def _async_open_conv(self, conv_id: str) -> None:
+    def _async_open_conv(self, conv_id: str, *, restart_sse: bool = True) -> None:
         if not conv_id:
             return
+        changed = conv_id != self.active_id
         self.active_id = conv_id
-        self.pin_bottom = True
+        if changed:
+            self._stop_sse()
+            self.pin_bottom = True
+            self.pending_approvals = []
+            self.active_question = None
+            self.pending_feedback_artifact = None
+            self.queued_messages = []
+            self.has_more = False
+            self.min_step = 0
 
         def _job() -> None:
             try:
                 det = self.client.get_detail(conv_id, limit=40)
-                self.events.put(("detail_ok", det))
+                self.events.put(("detail_ok", (det, restart_sse or changed)))
             except Exception as exc:
                 self.events.put(("toast", f"加载对话失败: {exc}"))
 
         threading.Thread(target=_job, daemon=True).start()
 
-    def _async_send(self, text: str) -> None:
+    def _async_load_older(self) -> None:
+        cid = self.active_id
+        if not cid or not self.has_more or self._loading_older or self.min_step <= 1:
+            if not self.has_more:
+                self._set_toast("已到达最早的历史消息")
+            return
+        self._loading_older = True
+        before = self.min_step
+        self._set_toast("正在加载更早的历史消息…", 2.0)
+
+        def _job() -> None:
+            try:
+                det = self.client.get_detail(cid, limit=40, before_step=before)
+                self.events.put(("older_ok", (cid, det)))
+            except Exception as exc:
+                self.events.put(("older_err", str(exc)))
+
+        threading.Thread(target=_job, daemon=True).start()
+
+    def _async_send(self, text: str, *, immediate: bool = False) -> None:
         cid = self.active_id
         if not cid or not text.strip():
             return
         opt = {
             "role": "user",
             "text": text,
-            "time_label": "发送中…",
+            "time_label": "⚡ 立即发送中…" if immediate else "发送中…",
             "date_label": "今天",
             "step_index": self.max_step + 9000,
             "_optimistic": True,
@@ -152,11 +269,16 @@ class AgydTUI:
         def _job() -> None:
             try:
                 self.client.send_message(cid, text, model=model)
-                self.events.put(("sent_ok", cid))
+                self.events.put(("sent_ok", (cid, immediate)))
             except Exception as exc:
                 self.events.put(("sent_err", str(exc)))
 
         threading.Thread(target=_job, daemon=True).start()
+
+    def _flush_next_queued(self) -> None:
+        if self.queued_messages and not self.is_running and self.active_id:
+            nxt = self.queued_messages.pop(0)
+            self._async_send(nxt, immediate=False)
 
     def _drain_events(self) -> bool:
         dirty = False
@@ -171,19 +293,25 @@ class AgydTUI:
             elif kind == "list_ok":
                 data, wanted = payload
                 self.bridge = data.get("bridge") or {}
-                self.projects = data.get("projects") or []
+                local_projs = scan_local_projects() if self._is_loopback_hub() else []
+                self.projects = merge_projects(data.get("projects") or [], local_projs)
                 self.conversations = data.get("conversations") or []
+
                 target = wanted or self.active_id or self.initial_conv_id
-                if target and any(c.get("id") == target for c in self.conversations):
-                    self.sidebar_idx = next(i for i, c in enumerate(self.conversations) if c.get("id") == target)
-                    if target != self.active_id or not self.detail:
+                if not target and self.conversations:
+                    # Prefer active pending-approval or running conversation on first launch!
+                    prio = next(
+                        (c for c in self.conversations if int(c.get("pending_approval_count") or 0) > 0),
+                        next((c for c in self.conversations if c.get("is_running")), self.conversations[0]),
+                    )
+                    target = str(prio["id"])
+                self._rebuild_sidebar(keep_conv_id=target if wanted else "")
+                if target and (target != self.active_id or not self.detail):
+                    if any(c.get("id") == target for c in self.conversations):
                         self._async_open_conv(target)
-                elif self.conversations:
-                    self.sidebar_idx = min(self.sidebar_idx, len(self.conversations) - 1)
-                    if not self.active_id:
-                        self._async_open_conv(str(self.conversations[0]["id"]))
+                        self._rebuild_sidebar(keep_conv_id=target)
             elif kind == "detail_ok":
-                det = payload
+                det, should_start_sse = payload
                 if det.get("id") != self.active_id:
                     continue
                 self.detail = det
@@ -196,18 +324,47 @@ class AgydTUI:
                 if self.pending_approvals and self.pending_approvals[0]["id"] != prev_apr:
                     curses.beep()
                 self.active_question = det.get("active_question")
+                self.pending_feedback_artifact = det.get("pending_feedback_artifact")
                 self.mobile_approval_enabled = bool(det.get("mobile_approval_enabled", True))
                 self.is_running = bool(det.get("is_running"))
                 self.active_tool = str(det.get("active_tool") or "")
                 self.max_step = int(det.get("max_step") or 0)
-                self._start_sse(self.active_id, self.max_step)
+                self.min_step = int(det.get("min_step") or 0)
+                self.has_more = bool(det.get("has_more"))
+                if should_start_sse:
+                    self._start_sse(self.active_id, self.max_step)
+                if not self.is_running:
+                    self._flush_next_queued()
+            elif kind == "older_ok":
+                cid, det = payload
+                self._loading_older = False
+                if cid != self.active_id:
+                    continue
+                older_msgs = list(det.get("messages") or [])
+                if older_msgs:
+                    existing_keys = {(m.get("step_index"), m.get("role")) for m in self.messages}
+                    fresh = [m for m in older_msgs if (m.get("step_index"), m.get("role")) not in existing_keys]
+                    self.messages = fresh + self.messages
+                    self.min_step = int(det.get("min_step") or self.min_step)
+                    self.has_more = bool(det.get("has_more"))
+                    self.pin_bottom = False
+                    self._set_toast(f"已加载 {len(fresh)} 条更早消息", 2.0)
+                else:
+                    self.has_more = False
+            elif kind == "older_err":
+                self._loading_older = False
+                self._set_toast(f"加载历史失败: {payload}", 3.5)
             elif kind == "sse":
                 self._apply_sse(*payload)
             elif kind == "sent_ok":
+                _, immediate = payload
                 for m in self.messages:
                     if m.get("_optimistic"):
-                        m["time_label"] = "已送达"
-                self._set_toast("已发送到 mm4 桌面 AGY", 2.0)
+                        m["time_label"] = "⚡ 已插队送达" if immediate else "已送达"
+                self._set_toast(
+                    "⚡ 已立即插队发送到运行中的 AGY" if immediate else "已发送到桌面 AGY",
+                    2.5,
+                )
             elif kind == "sent_err":
                 self.messages = [m for m in self.messages if not m.get("_optimistic")]
                 self.is_running = False
@@ -230,18 +387,25 @@ class AgydTUI:
                 self.pending_approvals = list(data.get("pending_approvals") or [])
             if "active_question" in data:
                 self.active_question = data.get("active_question")
+            if "pending_feedback_artifact" in data:
+                self.pending_feedback_artifact = data.get("pending_feedback_artifact")
             if "mobile_approval_enabled" in data:
                 self.mobile_approval_enabled = bool(data.get("mobile_approval_enabled"))
             if self.pending_approvals and self.pending_approvals[0]["id"] != prev_apr:
                 curses.beep()
-                self._set_toast("⚠ 收到 AGY 操作确认请求，按 Ctrl-Y 处理", 5.0)
+                self._set_toast("⚠ 收到 AGY 权限确认：点击按钮、按 ^Y 或输 y 回车处理", 6.0)
             if was_running and not self.is_running:
-                self._async_open_conv(self.active_id)
+                # Refresh messages without killing SSE socket unnecessarily!
+                self._async_open_conv(self.active_id, restart_sse=False)
                 self._async_fetch_list()
+                self._flush_next_queued()
         elif evt == "delta":
             incoming = data.get("messages") or []
             if any(m.get("role") == "user" for m in incoming):
                 self.messages = [m for m in self.messages if not m.get("_optimistic")]
+            # Drop stale trailing live "tools" placeholder when new messages arrive
+            if incoming and self.messages and self.messages[-1].get("role") == "tools":
+                self.messages.pop()
             for m in incoming:
                 st = int(m.get("step_index") or 0)
                 role = m.get("role")
@@ -261,15 +425,24 @@ class AgydTUI:
     def _main(self, stdscr: curses.window) -> None:
         if hasattr(curses, "set_escdelay"):
             curses.set_escdelay(25)
-        curses.raw()  # Disable IXON/VDSUSP/VDISCARD so Ctrl-Q/Ctrl-Y/Ctrl-O reach the TUI
+        curses.raw()
+        curses.nonl()  # Distinguish Enter (\r) from Ctrl-J (\n) for multi-line input!
+        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        if hasattr(curses, "mouseinterval"):
+            curses.mouseinterval(0)
         try:
-            init_colors()
+            sys.stdout.write(_BRACKETED_PASTE_ON)
+            sys.stdout.flush()
+            pal = apply_theme(self.theme_name)
+            self.theme_name = pal.name
             stdscr.keypad(True)
             stdscr.timeout(90)
             self._async_fetch_list(self.initial_conv_id)
 
             while self._running:
                 self._drain_events()
+                if time.monotonic() - self._last_list_refresh > 8.0:
+                    self._async_fetch_list()
                 render_tui(stdscr, self)
                 try:
                     key = stdscr.get_wch()
@@ -277,50 +450,306 @@ class AgydTUI:
                     continue
                 self._handle_key(stdscr, key)
         finally:
+            try:
+                sys.stdout.write(_BRACKETED_PASTE_OFF)
+                sys.stdout.flush()
+            except Exception:
+                pass
+            curses.nl()
             curses.noraw()
 
+    def _read_escape_seq(self, stdscr: curses.window) -> str:
+        """Read escape follow-up sequences (Alt+Enter, CSI-u Shift+Enter, Bracketed Paste)."""
+        stdscr.nodelay(True)
+        try:
+            try:
+                ch1 = stdscr.get_wch()
+            except curses.error:
+                return "ESC"
+            if ch1 in ("\r", "\n"):
+                return "ALT_ENTER"
+            if ch1 != "[":
+                return "ESC_OTHER"
+            seq: list[str] = []
+            for _ in range(28):
+                try:
+                    c = stdscr.get_wch()
+                except curses.error:
+                    break
+                if not isinstance(c, str):
+                    break
+                seq.append(c)
+                if "A" <= c <= "Z" or "a" <= c <= "z" or c == "~":
+                    break
+            code = "".join(seq)
+            if code == "200~":
+                # Bracketed paste: capture everything until \x1b[201~
+                pasted: list[str] = []
+                stdscr.timeout(80)
+                while True:
+                    try:
+                        pc = stdscr.get_wch()
+                    except curses.error:
+                        break
+                    if pc == "\x1b":
+                        tail = []
+                        stdscr.nodelay(True)
+                        for _ in range(6):
+                            try:
+                                tc = stdscr.get_wch()
+                            except curses.error:
+                                break
+                            if isinstance(tc, str):
+                                tail.append(tc)
+                                if tc == "~":
+                                    break
+                        stdscr.timeout(80)
+                        if "".join(tail) == "[201~":
+                            break
+                        pasted.append("\x1b" + "".join(tail))
+                    elif isinstance(pc, str):
+                        pasted.append(pc)
+                return "PASTE:" + "".join(pasted)
+            if code in ("13;2u", "27;2;13~"):
+                return "SHIFT_ENTER"
+            if code in ("13;5u", "27;5;13~"):
+                return "CTRL_ENTER"
+            return "ESC_OTHER"
+        finally:
+            stdscr.nodelay(False)
+            stdscr.timeout(90)
+
+    def _handle_mouse(self, stdscr: curses.window) -> None:
+        try:
+            _, mx, my, _, bstate = curses.getmouse()
+        except curses.error:
+            return
+
+        # Mouse wheel scrolling routed to hovered pane (sidebar vs chat)
+        sidebar_w = self.layout_info.get("sidebar_w", 0)
+        body_top = self.layout_info.get("body_top", 1)
+        body_bot = self.layout_info.get("body_bot", 20)
+        if bstate & WHEEL_UP:
+            if sidebar_w and mx < sidebar_w and body_top <= my < body_bot:
+                self.sidebar_scroll = max(0, self.sidebar_scroll - 3)
+                self.sidebar_idx = max(0, self.sidebar_idx - 3)
+            else:
+                self.pin_bottom = False
+                self.chat_scroll = max(0, self.chat_scroll - 3)
+            return
+        if bstate & WHEEL_DOWN:
+            if sidebar_w and mx < sidebar_w and body_top <= my < body_bot:
+                max_s = max(0, len(self.sidebar_rows) - 1)
+                self.sidebar_scroll = min(max_s, self.sidebar_scroll + 3)
+                self.sidebar_idx = min(max_s, self.sidebar_idx + 3)
+            else:
+                self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 3)
+                if self.chat_scroll >= self.chat_max_scroll:
+                    self.pin_bottom = True
+            return
+
+        if not (bstate & LEFT_CLICK):
+            return
+
+        # Check registered hit zones (last registered wins for overlapping zones)
+        for zy, zx1, zx2, action, payload in reversed(self.hit_zones):
+            if my == zy and zx1 <= mx <= zx2:
+                self._dispatch_hit(stdscr, action, payload, mx, my)
+                return
+
+    def _dispatch_hit(self, stdscr: curses.window, action: str, payload: Any, mx: int, my: int) -> None:
+        if action == "select_conv":
+            row_i, cid = payload
+            self.sidebar_idx = row_i
+            self._async_open_conv(cid)
+            self.focus = "input"
+        elif action == "toggle_group":
+            row_i, gid = payload
+            self.sidebar_idx = row_i
+            self.focus = "sidebar"
+            if gid in self.collapsed_groups:
+                self.collapsed_groups.remove(gid)
+            else:
+                self.collapsed_groups.add(gid)
+            self._rebuild_sidebar()
+        elif action == "new_conv_in_project":
+            action_new_conversation(self, stdscr, preselected_project_id=str(payload or ""))
+        elif action == "add_project":
+            action_add_project(self, stdscr)
+        elif action == "new_conv":
+            action_new_conversation(self, stdscr)
+        elif action == "refresh_list":
+            self._async_fetch_list()
+            self._set_toast("已刷新桌面项目与会话列表", 2.0)
+        elif action == "clear_filter":
+            self.sidebar_filter = ""
+            self._rebuild_sidebar()
+        elif action == "diff":
+            action_diff(self, stdscr)
+        elif action == "artifacts":
+            action_artifacts(app=self, stdscr=stdscr)
+        elif action == "model":
+            action_pick_model(self, stdscr)
+        elif action == "theme":
+            action_pick_theme(self, stdscr)
+        elif action == "toggle_approval_mode":
+            action_toggle_approval_mode(self)
+        elif action == "toggle_thoughts":
+            self.show_thoughts = not self.show_thoughts
+            self._set_toast("已展开全部思考过程" if self.show_thoughts else "已折叠思考过程", 2.0)
+        elif action == "toggle_thought_item":
+            mkey = str(payload or "")
+            if mkey:
+                if self.show_thoughts:
+                    # Drop out of global-all mode so clicking collapses this item cleanly
+                    self.show_thoughts = False
+                    self.expanded_thoughts.discard(mkey)
+                elif mkey in self.expanded_thoughts:
+                    self.expanded_thoughts.remove(mkey)
+                else:
+                    self.expanded_thoughts.add(mkey)
+        elif action == "toggle_todo":
+            self.show_todo_expanded = not self.show_todo_expanded
+        elif action == "open_question":
+            action_question(self, stdscr)
+        elif action == "load_older":
+            self._async_load_older()
+        elif action == "apr_allow":
+            resolve_pending_approval(self, "allow")
+        elif action == "apr_always":
+            resolve_pending_approval(self, "allow", always_allow=True)
+        elif action == "apr_deny":
+            resolve_pending_approval(self, "deny")
+        elif action == "apr_reason":
+            action_approval_deny_with_reason(self, stdscr)
+        elif action == "apr_modal":
+            action_approval(self, stdscr)
+        elif action == "queue_send_now":
+            if self.queued_messages:
+                nxt = self.queued_messages.pop(0)
+                self._async_send(nxt, immediate=True)
+        elif action == "queue_edit":
+            if self.queued_messages:
+                popped = self.queued_messages.pop(0)
+                self.input_buf.set_text(popped)
+                self.focus = "input"
+        elif action == "queue_cancel":
+            if self.queued_messages:
+                self.queued_messages.pop(0)
+                self._set_toast("已取消待发送消息", 2.0)
+        elif action == "send_now":
+            action_send_now(self)
+        elif action == "send_input":
+            self._submit_input(stdscr, force_immediate=False)
+        elif action == "focus_input":
+            self.focus = "input"
+            vis_row = int(payload or 0)
+            pfx_w = self.input_layout.get("prefix_w", 3)
+            start_r = self.input_layout.get("start_row", 0)
+            self.input_buf.set_cursor_from_click(vis_row, max(0, mx - pfx_w), start_r)
+
+    def _submit_input(self, stdscr: curses.window, *, force_immediate: bool = False) -> None:
+        if not force_immediate and self.input_buf.trailing_backslash_continue():
+            return
+        text = self.input_buf.text.strip()
+        self.input_buf.clear()
+        if not text:
+            if force_immediate and self.queued_messages:
+                action_send_now(self)
+            return
+        if text == "/":
+            chosen = run_picker_modal(stdscr, "快捷命令", SLASH_OPTIONS)
+            if chosen:
+                execute_command_or_send(self, stdscr, chosen)
+            return
+        execute_command_or_send(self, stdscr, text, force_immediate=force_immediate)
+
     def _handle_key(self, stdscr: curses.window, key: Any) -> None:
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            return
+        if key == curses.KEY_MOUSE:
+            self._handle_mouse(stdscr)
+            return
         if key in ("\x11", "\x03"):  # Ctrl-Q / Ctrl-C
             self._running = False
             return
+        if key == "\x1b":
+            ev = self._read_escape_seq(stdscr)
+            if ev in ("ALT_ENTER", "SHIFT_ENTER"):
+                self.focus = "input"
+                self.input_buf.insert_newline()
+                return
+            if ev == "CTRL_ENTER":
+                self._submit_input(stdscr, force_immediate=True)
+                return
+            if ev.startswith("PASTE:"):
+                self.focus = "input"
+                self.input_buf.insert_text(ev[6:])
+                return
+            if ev == "ESC":
+                if self.focus == "sidebar":
+                    if self.sidebar_filter:
+                        self.sidebar_filter = ""
+                        self._rebuild_sidebar()
+                    else:
+                        self.focus = "input"
+            return
+
         if key == "\t":  # Tab
             if self.show_sidebar:
                 self.focus = "sidebar" if self.focus == "input" else "input"
             return
-        if key == "\x02":  # Ctrl-B
+        if key == "\x02":  # Ctrl-B toggle sidebar
             self.show_sidebar = not self.show_sidebar
             if not self.show_sidebar:
                 self.focus = "input"
             return
-        if key == "\x0e":  # Ctrl-N
+        if key == "\x0e":  # Ctrl-N new conversation
             action_new_conversation(self, stdscr)
             return
-        if key == "\x04":  # Ctrl-D
+        if key == "\x10":  # Ctrl-P add folder as project
+            action_add_project(self, stdscr)
+            return
+        if key == "\x04":  # Ctrl-D Git diff
             action_diff(self, stdscr)
             return
-        if key == "\x01":  # Ctrl-A
+        if key == "\x01":  # Ctrl-A Artifacts
             action_artifacts(self, stdscr)
             return
-        if key == "\x0f":  # Ctrl-O
+        if key == "\x0f":  # Ctrl-O Model picker
             action_pick_model(self, stdscr)
             return
-        if key == "\x19":  # Ctrl-Y
+        if key == "\x07":  # Ctrl-G Send immediately (mid-run steer / flush queue)
+            action_send_now(self)
+            return
+        if key == "\x14":  # Ctrl-T Toggle expanded TODO checklist card
+            self.show_todo_expanded = not self.show_todo_expanded
+            return
+        if key == "\x12":  # Ctrl-R Toggle global thought process & tool details
+            self.show_thoughts = not self.show_thoughts
+            self._set_toast("已展开全部思考过程" if self.show_thoughts else "已折叠思考过程", 2.0)
+            return
+        if key in ("\x19", curses.KEY_F2):  # Ctrl-Y / F2 Approval or Question modal
             if self.pending_approvals:
                 action_approval(self, stdscr)
             elif self.active_question and not self.active_question.get("answered"):
                 action_question(self, stdscr)
+            elif self.pending_feedback_artifact:
+                action_artifacts(self, stdscr)
             else:
                 self._set_toast("当前无待确认或待选择弹窗")
             return
         if key == curses.KEY_PPAGE:
             self.pin_bottom = False
             self.chat_scroll = max(0, self.chat_scroll - 12)
+            if self.chat_scroll == 0 and self.has_more:
+                self._async_load_older()
             return
         if key == curses.KEY_NPAGE:
-            self.chat_scroll += 12
-            return
-        if key == curses.KEY_END:
-            self.pin_bottom = True
+            self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 12)
+            if self.chat_scroll >= self.chat_max_scroll:
+                self.pin_bottom = True
             return
 
         if self.focus == "sidebar":
@@ -329,27 +758,69 @@ class AgydTUI:
             self._handle_input_key(stdscr, key)
 
     def _handle_sidebar_key(self, stdscr: curses.window, key: Any) -> None:
-        if not self.conversations:
+        if key in ("\x0c",):  # Ctrl-L -> focus input (Neovim window nav)
+            self.focus = "input"
+            return
+        if key == "/":
+            action_filter_sidebar(self, stdscr)
+            return
+        if key in ("a",):
+            action_add_project(self, stdscr)
+            return
+        if key == "A":
+            self.include_archived = not self.include_archived
+            self._set_toast("已显示归档对话" if self.include_archived else "已隐藏归档对话")
+            self._async_fetch_list()
+            return
+        if key in ("r", "R"):
+            self._async_fetch_list()
+            self._set_toast("已刷新桌面项目与会话列表")
+            return
+
+        if not self.sidebar_rows:
             if key in ("n", "N"):
                 action_new_conversation(self, stdscr)
-            elif key in ("r", "R"):
-                self._async_fetch_list()
             return
+
+        item = self.sidebar_rows[self.sidebar_idx]
         if key in (curses.KEY_UP, "k"):
-            self.sidebar_idx = (self.sidebar_idx - 1) % len(self.conversations)
+            self.sidebar_idx = (self.sidebar_idx - 1) % len(self.sidebar_rows)
         elif key in (curses.KEY_DOWN, "j"):
-            self.sidebar_idx = (self.sidebar_idx + 1) % len(self.conversations)
-        elif key in ("\n", "\r", curses.KEY_ENTER):
-            cid = str(self.conversations[self.sidebar_idx]["id"])
-            self._async_open_conv(cid)
-            self.focus = "input"
+            self.sidebar_idx = (self.sidebar_idx + 1) % len(self.sidebar_rows)
+        elif key in (curses.KEY_LEFT, "h"):
+            gid = item["group_id"]
+            if item["kind"] == "group" and not item["collapsed"]:
+                self.collapsed_groups.add(gid)
+                self._rebuild_sidebar()
+            elif item["kind"] == "conv":
+                # Jump to parent group header
+                for idx in range(self.sidebar_idx - 1, -1, -1):
+                    if self.sidebar_rows[idx]["kind"] == "group" and self.sidebar_rows[idx]["group_id"] == gid:
+                        self.sidebar_idx = idx
+                        break
+        elif key in (curses.KEY_RIGHT, "l"):
+            if item["kind"] == "group":
+                self.collapsed_groups.discard(item["group_id"])
+                self._rebuild_sidebar()
+            else:
+                self.focus = "input"
+        elif key in ("\r", "\n", curses.KEY_ENTER, " "):
+            if item["kind"] == "group":
+                gid = item["group_id"]
+                if gid in self.collapsed_groups:
+                    self.collapsed_groups.remove(gid)
+                else:
+                    self.collapsed_groups.add(gid)
+                self._rebuild_sidebar()
+            else:
+                cid = str(item["conv"]["id"])
+                self._async_open_conv(cid)
+                self.focus = "input"
         elif key in ("n", "N"):
-            action_new_conversation(self, stdscr)
-        elif key in ("r", "R"):
-            self._async_fetch_list()
-            self._set_toast("已刷新桌面会话列表")
-        elif key in ("p", "P"):
-            conv = self.conversations[self.sidebar_idx]
+            pid = str(item.get("project_id") or "")
+            action_new_conversation(self, stdscr, preselected_project_id=pid if pid else None)
+        elif key in ("p", "P") and item["kind"] == "conv":
+            conv = item["conv"]
             nxt = not bool(conv.get("pinned"))
             try:
                 self.client.update_conversation(str(conv["id"]), pinned=nxt)
@@ -357,46 +828,57 @@ class AgydTUI:
                 self._async_fetch_list()
             except AgydAPIError as exc:
                 self._set_toast(str(exc))
-        elif key in ("x", "X"):
-            conv = self.conversations[self.sidebar_idx]
+        elif key in ("x", "X") and item["kind"] == "conv":
+            conv = item["conv"]
             try:
                 self.client.update_conversation(str(conv["id"]), archived=not bool(conv.get("archived")))
                 self._set_toast("已切换归档状态")
                 self._async_fetch_list()
             except AgydAPIError as exc:
                 self._set_toast(str(exc))
-        elif key in ("\x1b", 27):
-            self.focus = "input"
 
     def _handle_input_key(self, stdscr: curses.window, key: Any) -> None:
-        if key in ("\n", "\r", curses.KEY_ENTER):
-            text = "".join(self.input_buf).strip()
-            self.input_buf.clear()
-            self.input_cursor = 0
-            if not text:
-                return
-            if text == "/":
-                chosen = run_picker_modal(stdscr, "快捷命令", SLASH_OPTIONS)
-                if chosen:
-                    execute_command_or_send(self, stdscr, chosen)
-                return
-            execute_command_or_send(self, stdscr, text)
+        if key == "\n":  # Ctrl-J inserts newline cleanly (Enter is \r under curses.nonl())
+            self.input_buf.insert_newline()
+            return
+        if key in ("\r", curses.KEY_ENTER):
+            self._submit_input(stdscr, force_immediate=False)
             return
         if key in (curses.KEY_BACKSPACE, "\x7f", "\b", 127):
-            if self.input_cursor > 0:
-                self.input_buf.pop(self.input_cursor - 1)
-                self.input_cursor -= 1
+            self.input_buf.backspace()
+            return
+        if key == curses.KEY_DC:
+            self.input_buf.delete_forward()
+            return
+        if key == "\x17":  # Ctrl-W delete word back
+            self.input_buf.delete_word_back()
             return
         if key == curses.KEY_LEFT:
-            self.input_cursor = max(0, self.input_cursor - 1)
+            self.input_buf.move_left()
             return
         if key == curses.KEY_RIGHT:
-            self.input_cursor = min(len(self.input_buf), self.input_cursor + 1)
+            self.input_buf.move_right()
             return
-        if key == "\x15":  # Ctrl-U clear line
-            self.input_buf.clear()
-            self.input_cursor = 0
+        if key == curses.KEY_UP:
+            self.input_buf.move_up()
+            return
+        if key == curses.KEY_DOWN:
+            self.input_buf.move_down()
+            return
+        if key == curses.KEY_HOME:
+            self.input_buf.move_home()
+            return
+        if key in (curses.KEY_END, "\x05"):  # End / Ctrl-E
+            if self.input_buf.is_empty:
+                self.pin_bottom = True
+            else:
+                self.input_buf.move_end()
+            return
+        if key == "\x15":  # Ctrl-U clear line or buffer
+            self.input_buf.clear_line_or_all()
+            return
+        if key == "\x0c":  # Ctrl-L redraw
+            stdscr.clear()
             return
         if isinstance(key, str) and key.isprintable():
-            self.input_buf.insert(self.input_cursor, key)
-            self.input_cursor += 1
+            self.input_buf.insert_text(key)

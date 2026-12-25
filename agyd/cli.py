@@ -124,6 +124,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--set-url", default=None, help="Persist mm4 Hub URL")
     p_cfg.add_argument("--set-token", default=None, help="Persist Larum API token")
     p_cfg.add_argument("--set-model", default=None, help="Persist default model ID")
+    p_cfg.add_argument("--set-theme", default=None, help="Persist Neovim theme preset (e.g. tokyonight-night)")
+
+    p_proj = sub.add_parser("add-project", help="Register a folder as an Antigravity Desktop Project")
+    p_proj.add_argument("path", help="Folder path to register as a project")
+    p_proj.add_argument("-n", "--name", default="", help="Optional custom project display name")
+    p_proj.add_argument("--mkdir", action="store_true", help="Create the folder if it does not exist yet")
     return p
 
 
@@ -132,13 +138,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "config":
-        if args.set_url is not None or args.set_token is not None or args.set_model is not None:
-            saved = save_config(hub_url=args.set_url, api_token=args.set_token, default_model=args.set_model)
+        if args.set_url is not None or args.set_token is not None or args.set_model is not None or args.set_theme is not None:
+            saved = save_config(
+                hub_url=args.set_url,
+                api_token=args.set_token,
+                default_model=args.set_model,
+                theme=args.set_theme,
+            )
             print(f"已保存配置 -> {saved.config_path}")
         cfg = load_config(hub_url=args.url, api_token=args.token)
         print(f"Hub URL : {cfg.base_url}")
         print(f"Token   : {'<set>' if cfg.api_token else '<empty>'}")
         print(f"Model   : {cfg.default_model or '<default>'}")
+        print(f"Theme   : {cfg.theme or '<auto from Neovim>'}")
         return 0
 
     cfg = load_config(hub_url=args.url, api_token=args.token)
@@ -151,6 +163,12 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_doctor(client)
         if args.cmd == "diff":
             return _cmd_diff(client, args.target, args.scope)
+        if args.cmd == "add-project":
+            res = client.create_project(args.path, name=args.name, create_dir=bool(args.mkdir))
+            proj = res.get("project") or {}
+            status = "已创建 Project" if res.get("created") else "Project 已存在"
+            print(f"{status}: {proj.get('name')} ({proj.get('id')}) -> {proj.get('workspace_path')}")
+            return 0
         if args.cmd == "chat":
             cid = _resolve_target_conv(client, args.target)
             if args.tui and sys.stdout.isatty():

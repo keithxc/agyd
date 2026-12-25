@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import socket
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from . import __version__
 from .config import AgydConfig
+from .projects import create_local_project
 
 
 class AgydAPIError(RuntimeError):
@@ -88,11 +91,25 @@ class AgydClient:
         items = res.get("models")
         return items if isinstance(items, list) else []
 
-    def list_conversations(self, *, limit: int = 35, include_archived: bool = False) -> dict[str, Any]:
+    def list_conversations(self, *, limit: int = 100, include_archived: bool = False) -> dict[str, Any]:
         q: dict[str, Any] = {"limit": limit}
         if include_archived:
             q["include_archived"] = "true"
         return self._request_json("GET", "api/v1/agy/conversations", query=q, timeout=8.0)
+
+    def create_project(self, path: str, *, name: str = "", create_dir: bool = False) -> dict[str, Any]:
+        """Register a folder as an Antigravity Desktop project via Hub API (with local loopback fallback)."""
+        body: dict[str, Any] = {"path": path, "name": name, "create_dir": bool(create_dir)}
+        try:
+            return self._request_json("POST", "api/v1/agy/projects", body=body, timeout=10.0)
+        except AgydAPIError as exc:
+            parsed = urllib.parse.urlparse(self.config.base_url)
+            if exc.status_code == 404 and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+                try:
+                    return create_local_project(path, name=name, create_dir=create_dir)
+                except ValueError as verr:
+                    raise AgydAPIError(str(verr), status_code=400) from verr
+            raise
 
     def get_detail(
         self,
@@ -207,13 +224,46 @@ class AgydClient:
         *,
         after_step: int = 0,
         stop_event: threading.Event | None = None,
+        on_open: Callable[[Callable[[], None]], None] | None = None,
         timeout: float = 80.0,
     ) -> Iterator[tuple[str, dict[str, Any]]]:
-        """Stream W3C SSE frames `(event_name, json_payload)` cleanly until EOF or stop_event."""
+        """Stream W3C SSE frames `(event_name, json_payload)` with instant socket close on stop."""
         escaped = urllib.parse.quote(conv_id, safe="")
-        url = f"{self.config.base_url}/api/v1/agy/conversations/{escaped}/events?after_step={max(0, after_step)}"
-        req = urllib.request.Request(url, headers=self._headers(accept="text/event-stream"), method="GET")
-        with self._opener.open(req, timeout=timeout) as resp:
+        parsed = urllib.parse.urlparse(self.config.base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        prefix = parsed.path.rstrip("/")
+        target = f"{prefix}/api/v1/agy/conversations/{escaped}/events?after_step={max(0, after_step)}"
+        conn: http.client.HTTPConnection = (
+            http.client.HTTPSConnection(host, port, timeout=timeout)
+            if parsed.scheme == "https"
+            else http.client.HTTPConnection(host, port, timeout=timeout)
+        )
+
+        def _force_close() -> None:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        if on_open is not None:
+            on_open(_force_close)
+        try:
+            conn.request("GET", target, headers=self._headers(accept="text/event-stream"))
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                detail = resp.read(240).decode("utf-8", "replace")
+                raise AgydAPIError(f"HTTP {resp.status}: {detail}", status_code=resp.status)
             event_name = ""
             data_lines: list[str] = []
             while True:
@@ -247,3 +297,5 @@ class AgydClient:
                     if val.startswith(" "):
                         val = val[1:]
                     data_lines.append(val)
+        finally:
+            _force_close()

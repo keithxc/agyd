@@ -118,11 +118,11 @@ def _render_blocks(blocks: list[dict[str, Any]], fallback_text: str, width: int)
                     lines.append(("body", pad + wl))
         elif kind == "code":
             lang = str(blk.get("lang") or "code")
-            lines.append(("code_bar", f"┌─ {lang} " + "─" * max(2, min(36, width - len(lang) - 5))))
+            lines.append(("code_bar", f"╭─ {lang} " + "─" * max(2, min(40, width - len(lang) - 5))))
             for cl in text.splitlines()[:120]:
                 for wl in wrap_cjk(cl, max(8, width - 3)):
                     lines.append(("code", "│ " + wl))
-            lines.append(("code_bar", "└" + "─" * max(4, min(40, width - 2))))
+            lines.append(("code_bar", "╰" + "─" * max(4, min(44, width - 2))))
         elif kind == "images":
             imgs = blk.get("items") or []
             if imgs:
@@ -138,15 +138,74 @@ def render_chat_lines(
     width: int,
     *,
     show_thoughts: bool = False,
+    expanded_thoughts: set[str] | None = None,
 ) -> list[tuple[str, str]]:
     """Convert AGY transcript messages into styled `(tag, line)` rows for the TUI viewport."""
     out: list[tuple[str, str]] = []
     inner_w = max(16, width - 2)
     last_date = ""
+    exp_set = expanded_thoughts or set()
 
-    for msg in messages:
+    def _emit_thought_block(
+        msg_key: str,
+        *,
+        title_prefix: str,
+        tools: list[str],
+        tool_cnt: int,
+        tool_details: list[dict[str, Any]],
+        thinking: str,
+        live: bool = False,
+    ) -> None:
+        is_open = show_thoughts or (msg_key in exp_set)
+        arrow = "▾" if is_open else "▸"
+        parts: list[str] = []
+        if thinking:
+            parts.append("思考过程")
+        if tool_cnt > 0:
+            t_str = f"{tool_cnt} 次工具" + (f" ({', '.join(tools[:4])})" if tools else "")
+            parts.append(t_str)
+        label = " · ".join(parts) if parts else "处理中"
+        hint = " [点击收起]" if is_open else " [点击展开 / ^R]"
+        tag = f"thought_toggle:{msg_key}"
+        out.append((tag, truncate_width(f"  {arrow} {title_prefix}{label}{hint}", inner_w)))
+        if is_open:
+            for det in tool_details[:10]:
+                line = f"    │ ⚙ {det.get('name', '')}: {det.get('summary', '')}"
+                out.append(("thought_body", truncate_width(line, inner_w)))
+            if thinking:
+                if tool_details:
+                    out.append(("muted", "    │ " + "┄" * min(36, max(8, inner_w - 8))))
+                for wl in wrap_cjk(thinking[:2400], max(10, inner_w - 6)):
+                    out.append(("thought_body", "    │ " + wl))
+            if live and not tool_details and not thinking:
+                out.append(("thought_body", "    │ 正在思考…"))
+
+    for idx_m, msg in enumerate(messages):
         role = str(msg.get("role") or "")
+        step_id = int(msg.get("step_index") or idx_m)
+        msg_key = f"{role}:{step_id}"
         if role == "tools":
+            tools = msg.get("tools") or []
+            tool_cnt = int(msg.get("tool_count") or len(tools))
+            tool_details = msg.get("tool_details") or []
+            thinking = str(msg.get("thinking") or "").strip()
+            arts = msg.get("artifacts") or []
+            if tool_cnt > 0 or thinking:
+                tlabel = str(msg.get("time_label") or "进行中")
+                _emit_thought_block(
+                    msg_key,
+                    title_prefix=f"💭 {tlabel} · ",
+                    tools=tools,
+                    tool_cnt=tool_cnt,
+                    tool_details=tool_details,
+                    thinking=thinking,
+                    live=(tlabel == "进行中"),
+                )
+            for art in arts:
+                fname = str(art.get("filename") or "artifact.md")
+                req_fb = bool(art.get("request_feedback"))
+                badge = " [待批准 · 点此或 ^A]" if req_fb else " [点此或 ^A 预览]"
+                out.append(("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w)))
             continue
         date_lbl = str(msg.get("date_label") or "")
         if date_lbl and date_lbl != last_date:
@@ -187,17 +246,15 @@ def render_chat_lines(
         tool_details = msg.get("tool_details") or []
         thinking = str(msg.get("thinking") or "").strip()
         if tool_cnt > 0 or thinking:
-            summary = f"  ⚡ Thought · {tool_cnt} 次工具" + (f" ({', '.join(tools[:4])})" if tools else "")
-            if not show_thoughts:
-                summary += "  [/thought 展开]"
-            out.append(("muted", truncate_width(summary, inner_w)))
-            if show_thoughts:
-                for det in tool_details[:8]:
-                    line = f"    • {det.get('name', '')}: {det.get('summary', '')}"
-                    out.append(("muted", truncate_width(line, inner_w)))
-                if thinking:
-                    for wl in wrap_cjk(thinking[:400], max(10, inner_w - 4)):
-                        out.append(("muted", "    " + wl))
+            _emit_thought_block(
+                msg_key,
+                title_prefix="💭 ",
+                tools=tools,
+                tool_cnt=tool_cnt,
+                tool_details=tool_details,
+                thinking=thinking,
+                live=False,
+            )
 
         text = str(msg.get("text") or "")
         blocks = msg.get("blocks") or []
@@ -208,16 +265,16 @@ def render_chat_lines(
         for art in msg.get("artifacts") or []:
             fname = str(art.get("filename") or "artifact.md")
             req_fb = bool(art.get("request_feedback"))
-            badge = " [待批准 · Ctrl-A / /artifacts]" if req_fb else " [Ctrl-A 预览]"
-            out.append(("accent", truncate_width(f"  📄 {fname}{badge}", inner_w)))
+            badge = " [待批准 · 点此或 ^A]" if req_fb else " [点此或 ^A 预览]"
+            out.append(("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w)))
             if art.get("summary"):
                 out.append(("muted", truncate_width(f"     {art['summary']}", inner_w)))
 
         ask = msg.get("ask_questions")
         if isinstance(ask, dict) and ask.get("questions"):
             answered = bool(ask.get("answered"))
-            tag = "muted" if answered else "warn"
-            label = "✓ 已回复选择" if answered else "❓ AGY 等待你选择 · 按 Ctrl-Y 或输入 /ask 弹窗选择"
+            tag = "muted" if answered else "ask_card"
+            label = "✓ 已回复选择" if answered else "❓ AGY 等待你选择 · 点此或按 ^Y / /ask 弹窗选择"
             out.append((tag, truncate_width(f"  {label}", inner_w)))
             for qi, q in enumerate(ask["questions"], start=1):
                 out.append((tag, truncate_width(f"     {qi}. {q.get('question', '')}", inner_w)))

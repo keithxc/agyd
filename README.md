@@ -22,22 +22,29 @@ agyd
 
 ## Commands
 
-- `agyd` — Launch full-screen split-pane Curses TUI (Sidebar + Chat + Steps + Approval Dock + Modals)
+- `agyd` — Launch full-screen Neovim-styled split-pane Curses TUI (Desktop Folder Tree + Chat + Live Tools/Steps + Approval Card + Running Queue + Modals)
 - `agyd ls [--archived]` — List `mm4` Desktop AGY conversations
+- `agyd add-project <folder> [-n name] [--mkdir]` — Register a folder (or create a new one) as an Antigravity Desktop Project
 - `agyd chat [index_or_id]` — Scrollback-friendly inline REPL (defaults to latest conversation)
 - `agyd new [-p project] [-m model] "<prompt>"` — Create a new Desktop AGY conversation on `mm4`
 - `agyd diff [index_or_id]` — Colorized Git diff from the conversation's `mm4` workspace
 - `agyd doctor` — Verify `mm4` Hub, Desktop Sidecar, and Hooks health
-- `agyd config --set-url ... --set-token ...` — Manage host-local connection config
+- `agyd config --set-url ... --set-token ... --set-theme ...` — Manage host-local connection & theme config
 
-## TUI Shortcuts & Slash Commands
+## TUI Shortcuts, Mouse & Slash Commands
 
-- `Tab`: switch focus between Input Box and Conversation Sidebar (`Ctrl-B` toggles sidebar)
-- `Ctrl-Y` / `/approve` / `/ask`: open pending `PreToolUse` approval or `ask_question` choice modal
-- `Ctrl-A` / `/artifacts`: browse & preview Markdown plans/artifacts + one-key `Proceed` approval
+- **Mouse**: click sidebar conversations to switch, click folder groups to collapse/expand, click `[+]` on any folder to start a chat there, click `[+项目]` to add a folder as Project, scroll wheel over sidebar or chat, click Approval / Queue / Top Bar buttons directly
+- **Multi-line input**: `Ctrl-J`, `Shift+Enter`, `Alt+Enter`, trailing `\` + `Enter`, or multi-line bracketed paste insert newlines cleanly; `↑`/`↓` navigate lines or recall sent history
+- **Mid-run Queue & Send Now**: while AGY is running, `Enter` queues the follow-up message; click `[⚡ 立即发送]` or press `Ctrl-G` / `Ctrl+Enter` / `/sendnow` to inject immediately into the running turn
+- **Approvals**: click `[✓ 允许]` / `[✓ 同类放行]` / `[✕ 拒绝]` directly on the card, press `Ctrl-Y` / `F2` for detail modal, or enter `y`/`a`/`n` while approval is pending
+- `Ctrl-T` / `/todo` (or click the top TODO bar): expand/collapse the multi-item TODO checklist card
+- `Ctrl-R` / `/thought` (or click any `▸ 💭 思考过程` line in chat): expand/collapse thinking process & tool-call details
+- `Ctrl-P` / `/add-project`: browse or create a folder and add it as an Antigravity Project
+- `Ctrl-N` / `/new`: create a new Desktop AGY conversation in any project
+- `Ctrl-A` / `/artifacts`: browse & preview Markdown plans/artifacts + one-key/click `Proceed` approval
 - `Ctrl-D` / `/diff`: open colorized Git diff viewer
 - `Ctrl-O` / `/model`: pick reasoning model
-- `Ctrl-N` / `/new`: create a new Desktop AGY conversation
-- `/`: open interactive slash-command palette (`/plan`, `/grill-me`, `/compact`, `/goal`, `/boost`, `/learn`, `/thought`, `/rename`, `/pin`, `/archive`, `/delete`)
-- `PgUp` / `PgDn` / `End`: scroll chat history
-- `Ctrl-Q` / `/q`: quit
+- `/theme`: switch Neovim colorscheme (`tokyonight-night`, `catppuccin`, `kanagawa`, `gruvbox`, `rose-pine`, `everforest`; auto-reads `~/.local/state/nvim/colorscheme`)
+- `Tab` / `Ctrl-B`: switch focus or toggle left sidebar (`j`/`k`/`h`/`l`/`n`/`a`/`p`/`x`/`/` in sidebar)
+- `PgUp` / `PgDn` / `/more`: scroll & load older history messages
+- `Ctrl-Q` / `Ctrl-C` / `/q`: quit

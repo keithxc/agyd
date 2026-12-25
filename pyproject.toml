@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agyd"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency terminal TUI & CLI controller for mm4 Antigravity Desktop synced with Larum"
 requires-python = ">=3.10"
 readme = "README.md"
