@@ -797,5 +797,156 @@ def test_archive_switches_right_pane_and_keeps_sidebar_scroll_steady(tmp_path: P
     assert app.messages == []
 
 
+def test_active_question_dismisses_on_submit_and_ignores_stale_replays(tmp_path: Path, monkeypatch: Any) -> None:
+    from agyd.tui import AgydTUI
+
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    sent_payloads: list[tuple[str, str]] = []
+    reopened: list[str] = []
+
+    monkeypatch.setattr(
+        client,
+        "send_message",
+        lambda cid, text, model="": sent_payloads.append((cid, text)) or {"ok": True},
+    )
+    monkeypatch.setattr(app, "_start_sse", lambda cid, cur: None)
+    monkeypatch.setattr(app, "_async_open_conv", lambda cid, restart_sse=True: reopened.append(cid))
+
+    q119 = {
+        "step_index": 119,
+        "answered": False,
+        "questions": [{"question": "Choose a mode?", "options": ["Fast", "Safe"], "is_multi_select": False}],
+    }
+    app.active_id = "conv-q"
+    app.events.put(
+        (
+            "detail_ok",
+            (
+                {
+                    "id": "conv-q",
+                    "title": "Question Test",
+                    "max_step": 119,
+                    "is_running": True,
+                    "active_question": q119,
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "step_index": 119,
+                            "text": "Please pick:",
+                            "ask_questions": dict(q119),
+                        }
+                    ],
+                },
+                False,
+            ),
+        )
+    )
+    app._drain_events()
+    assert app.active_question is not None
+    assert any(t == "ask_card" for t, _ in render_chat_lines(app.messages, width=70))
+
+    # 1) Submitting answer immediately hides bottom bar & flips inline card to answered
+    app.submit_question_answer(q119, "1. Choose a mode?: Fast")
+    assert app.active_question is None
+    assert app.messages[0]["ask_questions"]["answered"] is True
+    assert not any(t == "ask_card" for t, _ in render_chat_lines(app.messages, width=70))
+
+    # 2) Replayed SSE state & detail_ok with the same step_index=119 must NOT resurrect it
+    app._apply_sse("conv-q", "state", {"is_running": True, "active_question": dict(q119)})
+    assert app.active_question is None
+    app.events.put(
+        (
+            "detail_ok",
+            (
+                {
+                    "id": "conv-q",
+                    "title": "Question Test",
+                    "max_step": 119,
+                    "is_running": True,
+                    "active_question": dict(q119),
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "step_index": 119,
+                            "text": "Please pick:",
+                            "ask_questions": dict(q119),
+                        }
+                    ],
+                },
+                False,
+            ),
+        )
+    )
+    app._drain_events()
+    assert app.active_question is None
+    assert app.messages[0]["ask_questions"]["answered"] is True
+
+    # 3) A genuinely NEW question at a higher step_index=140 DOES appear
+    q140 = {
+        "step_index": 140,
+        "answered": False,
+        "questions": [{"question": "Deploy now?", "options": ["Yes", "No"], "is_multi_select": False}],
+    }
+    app.max_step = 140
+    app._apply_sse("conv-q", "state", {"is_running": True, "active_question": q140})
+    assert app.active_question is not None and app.active_question["step_index"] == 140
+
+    # 4) Once a later message arrives via delta (step 142 > 140), q140 is auto-resolved
+    app._apply_sse(
+        "conv-q",
+        "delta",
+        {"max_step": 142, "messages": [{"role": "assistant", "step_index": 142, "text": "Continuing…"}]},
+    )
+    assert app.active_question is None
+
+    # 5) Stale Hub active_question on an already-progressed conversation (step 291 < max_step 293) is suppressed
+    q291 = {
+        "step_index": 291,
+        "answered": False,
+        "questions": [{"question": "Old cancelled Q", "options": ["A", "B"], "is_multi_select": False}],
+    }
+    app.active_id = "conv-old"
+    app.events.put(
+        (
+            "detail_ok",
+            (
+                {
+                    "id": "conv-old",
+                    "title": "Progressed Conv",
+                    "max_step": 293,
+                    "is_running": False,
+                    "active_question": q291,
+                    "messages": [
+                        {"role": "assistant", "step_index": 291, "text": "Q", "ask_questions": dict(q291)},
+                        {"role": "assistant", "step_index": 293, "text": "Already moved on"},
+                    ],
+                },
+                False,
+            ),
+        )
+    )
+    app._drain_events()
+    assert app.active_question is None
+    assert app.messages[0]["ask_questions"]["answered"] is True
+
+    # 6) Failed send rolls back dismissed question key so user can retry
+    q300 = {
+        "step_index": 300,
+        "answered": False,
+        "questions": [{"question": "Retry Q?", "options": ["OK"], "is_multi_select": False}],
+    }
+    app.active_id = "conv-retry"
+    app.max_step = 300
+    app.active_question = q300
+    q_key = app.mark_question_answered(q300)
+    assert q_key is not None and q_key in app._answered_questions
+    app.events.put(("sent_err", ("network timeout", q_key, None)))
+    app._drain_events()
+    assert q_key not in app._answered_questions
+    assert "conv-retry" in reopened
+
+
+
 
 

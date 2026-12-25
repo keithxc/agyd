@@ -101,6 +101,8 @@ class AgydTUI:
         self.pending_approvals: list[dict[str, Any]] = []
         self.active_question: dict[str, Any] | None = None
         self.pending_feedback_artifact: dict[str, Any] | None = None
+        self._answered_questions: set[tuple[str, int, str]] = set()
+        self._dismissed_feedback_artifacts: set[tuple[str, str]] = set()
         self.approval_intercept = bool(client.config.approval_intercept)
         self.mobile_approval_enabled = self.approval_intercept
         preset_key = read_desktop_permission_preset() if self._is_loopback_hub() else "AGENT_PERMISSION_PRESET_TURBO"
@@ -734,10 +736,120 @@ class AgydTUI:
 
         threading.Thread(target=_job, daemon=True).start()
 
-    def _async_send(self, text: str, *, immediate: bool = False) -> None:
+    @staticmethod
+    def _question_key(conv_id: str, q: dict[str, Any] | None) -> tuple[str, int, str] | None:
+        if not conv_id or not isinstance(q, dict):
+            return None
+        qs = q.get("questions") or []
+        if not qs:
+            return None
+        step_idx = int(q.get("step_index") or 0)
+        first_q = str(qs[0].get("question") or "")[:120] if isinstance(qs[0], dict) else ""
+        return (conv_id, step_idx, first_q)
+
+    def _latest_real_step(self) -> int:
+        latest = int(self.max_step or 0)
+        for m in self.messages:
+            if m.get("_optimistic"):
+                continue
+            st = int(m.get("step_index") or 0)
+            if st > latest:
+                latest = st
+        return latest
+
+    def _is_question_resolved(self, conv_id: str, q: dict[str, Any] | None) -> bool:
+        if not isinstance(q, dict) or not q.get("questions"):
+            return True
+        if q.get("answered"):
+            return True
+        q_key = self._question_key(conv_id, q)
+        if q_key and q_key in self._answered_questions:
+            return True
+        q_step = int(q.get("step_index") or 0)
+        if q_step > 0 and self._latest_real_step() > q_step:
+            return True
+        return False
+
+    def _normalize_active_question(self, conv_id: str, q: dict[str, Any] | None) -> dict[str, Any] | None:
+        if self._is_question_resolved(conv_id, q):
+            return None
+        return q
+
+    def _sync_message_ask_states(self, conv_id: str) -> None:
+        """Mark answered or superseded ask_question cards so they stop rendering as pending."""
+        if not conv_id:
+            return
+        latest = self._latest_real_step()
+        for idx, m in enumerate(self.messages):
+            ask = m.get("ask_questions")
+            if not isinstance(ask, dict) or ask.get("answered"):
+                continue
+            q_step = int(ask.get("step_index") or m.get("step_index") or 0)
+            q_key = self._question_key(conv_id, {**ask, "step_index": q_step})
+            superseded = q_step > 0 and latest > q_step
+            if superseded or (q_key and q_key in self._answered_questions):
+                new_ask = dict(ask)
+                new_ask["answered"] = True
+                new_msg = dict(m)
+                new_msg["ask_questions"] = new_ask
+                self.messages[idx] = new_msg
+
+    def mark_question_answered(self, q: dict[str, Any] | None = None) -> tuple[str, int, str] | None:
+        """Immediately dismiss active_question and flip its chat history card to answered."""
+        target = q or self.active_question
+        q_key = self._question_key(self.active_id, target)
+        if q_key:
+            self._answered_questions.add(q_key)
+        self.active_question = None
+        self._sync_message_ask_states(self.active_id)
+        return q_key
+
+    def _normalize_pending_feedback(self, conv_id: str, art: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(art, dict):
+            return None
+        path = str(art.get("path") or art.get("filename") or "")
+        if conv_id and path and (conv_id, path) in self._dismissed_feedback_artifacts:
+            return None
+        return art
+
+    def dismiss_pending_feedback(self, art: dict[str, Any] | None = None) -> tuple[str, str] | None:
+        target = art or self.pending_feedback_artifact
+        if not isinstance(target, dict) or not self.active_id:
+            self.pending_feedback_artifact = None
+            return None
+        path = str(target.get("path") or target.get("filename") or "")
+        key = (self.active_id, path) if path else None
+        if key:
+            self._dismissed_feedback_artifacts.add(key)
+        self.pending_feedback_artifact = None
+        return key
+
+    def submit_question_answer(self, q: dict[str, Any], answer_text: str) -> None:
+        """Dismiss the interactive question UI immediately and dispatch the formatted answer."""
+        if not answer_text.strip():
+            return
+        q_key = self.mark_question_answered(q)
+        self._async_send(
+            answer_text,
+            immediate=self.is_running,
+            from_question=True,
+            dismissed_q=q_key,
+        )
+
+    def _async_send(
+        self,
+        text: str,
+        *,
+        immediate: bool = False,
+        from_question: bool = False,
+        dismissed_q: tuple[str, int, str] | None = None,
+    ) -> None:
         cid = self.active_id
         if not cid or not text.strip():
             return
+        if dismissed_q is None and self.active_question:
+            dismissed_q = self.mark_question_answered()
+        dismissed_fb = self.dismiss_pending_feedback() if self.pending_feedback_artifact else None
         opt = {
             "role": "user",
             "text": text,
@@ -757,9 +869,9 @@ class AgydTUI:
         def _job() -> None:
             try:
                 self.client.send_message(cid, text, model=model)
-                self.events.put(("sent_ok", (cid, immediate)))
+                self.events.put(("sent_ok", (cid, immediate, from_question)))
             except Exception as exc:
-                self.events.put(("sent_err", str(exc)))
+                self.events.put(("sent_err", (str(exc), dismissed_q, dismissed_fb)))
 
         threading.Thread(target=_job, daemon=True).start()
 
@@ -881,8 +993,14 @@ class AgydTUI:
                 self.pending_approvals = list(det.get("pending_approvals") or [])
                 if self.pending_approvals and self.pending_approvals[0]["id"] != prev_apr:
                     curses.beep()
-                self.active_question = det.get("active_question")
-                self.pending_feedback_artifact = det.get("pending_feedback_artifact")
+                self.max_step = int(det.get("max_step") or 0)
+                self.min_step = int(det.get("min_step") or 0)
+                self.has_more = bool(det.get("has_more"))
+                self.active_question = self._normalize_active_question(cid, det.get("active_question"))
+                self.pending_feedback_artifact = self._normalize_pending_feedback(
+                    cid, det.get("pending_feedback_artifact")
+                )
+                self._sync_message_ask_states(cid)
                 if self._is_loopback_hub():
                     pkey = read_desktop_permission_preset()
                     self.desktop_preset_short = DESKTOP_PERMISSION_PRESETS.get(pkey, ("⚡ Turbo", ""))[0]
@@ -896,9 +1014,6 @@ class AgydTUI:
                     self.completed_info = None
                 elif self.completed_info is not None and self.completed_info.get("conv_id") == cid:
                     self.completed_info["is_error"] = bool(self.messages and self.messages[-1].get("role") == "error")
-                self.max_step = int(det.get("max_step") or 0)
-                self.min_step = int(det.get("min_step") or 0)
-                self.has_more = bool(det.get("has_more"))
                 if should_start_sse:
                     self._start_sse(self.active_id, self.max_step)
                 if was_same_running and not self.is_running:
@@ -934,18 +1049,38 @@ class AgydTUI:
             elif kind == "sse":
                 self._apply_sse(*payload)
             elif kind == "sent_ok":
-                _, immediate = payload
+                if len(payload) == 3:
+                    _, immediate, from_question = payload
+                else:
+                    _, immediate = payload
+                    from_question = False
                 for m in self.messages:
                     if m.get("_optimistic"):
                         m["time_label"] = "⚡ 已插队送达" if immediate else "已送达"
-                self._set_toast(
-                    "⚡ 已立即插队发送到运行中的 AGY" if immediate else "已发送到桌面 AGY",
-                    2.5,
-                )
+                if from_question:
+                    self._set_toast(
+                        "✓ 已提交选择（若桌面端仍挂着原选择弹窗，请在桌面端点确认或取消）",
+                        4.5,
+                    )
+                else:
+                    self._set_toast(
+                        "⚡ 已立即插队发送到运行中的 AGY" if immediate else "已发送到桌面 AGY",
+                        2.5,
+                    )
             elif kind == "sent_err":
+                if isinstance(payload, tuple):
+                    err_msg, dismissed_q, dismissed_fb = payload
+                else:
+                    err_msg, dismissed_q, dismissed_fb = str(payload), None, None
                 self.messages = [m for m in self.messages if not m.get("_optimistic")]
                 self.is_running = False
-                self._set_toast(f"发送失败: {payload}", 4.5)
+                if dismissed_q:
+                    self._answered_questions.discard(dismissed_q)
+                    if self.active_id:
+                        self._async_open_conv(self.active_id, restart_sse=False)
+                if dismissed_fb:
+                    self._dismissed_feedback_artifacts.discard(dismissed_fb)
+                self._set_toast(f"发送失败: {err_msg}", 4.5)
         return dirty
 
     def _apply_sse(self, cid: str, evt: str, data: dict[str, Any]) -> None:
@@ -963,9 +1098,12 @@ class AgydTUI:
             if "pending_approvals" in data:
                 self.pending_approvals = list(data.get("pending_approvals") or [])
             if "active_question" in data:
-                self.active_question = data.get("active_question")
+                self.active_question = self._normalize_active_question(cid, data.get("active_question"))
+                self._sync_message_ask_states(cid)
             if "pending_feedback_artifact" in data:
-                self.pending_feedback_artifact = data.get("pending_feedback_artifact")
+                self.pending_feedback_artifact = self._normalize_pending_feedback(
+                    cid, data.get("pending_feedback_artifact")
+                )
             if "mobile_approval_enabled" in data:
                 self.mobile_approval_enabled = bool(data.get("mobile_approval_enabled"))
             if not was_running and self.is_running:
@@ -1007,6 +1145,8 @@ class AgydTUI:
             new_max = int(data.get("max_step") or self.max_step)
             if new_max > self.max_step:
                 self.max_step = new_max
+            self.active_question = self._normalize_active_question(cid, self.active_question)
+            self._sync_message_ask_states(cid)
 
     def _main(self, stdscr: curses.window) -> None:
         if hasattr(curses, "set_escdelay"):

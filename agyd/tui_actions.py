@@ -456,12 +456,12 @@ def action_approval_deny_with_reason(app: Any, stdscr: curses.window) -> None:
 
 def action_question(app: Any, stdscr: curses.window) -> None:
     q = app.active_question
-    if not q or not q.get("questions"):
+    if not q or q.get("answered") or not q.get("questions"):
         app._set_toast("当前对话没有待回答的选择题")
         return
     ans = run_question_modal(stdscr, q)
     if ans:
-        app._async_send(ans, immediate=app.is_running)
+        app.submit_question_answer(q, ans)
 
 
 def action_artifacts(
@@ -496,6 +496,7 @@ def action_artifacts(
         image_renderer=getattr(app, "render_inline_image", None),
     )
     if act == "proceed":
+        app.dismiss_pending_feedback(art)
         app._async_send(f"已审阅 {art.get('filename', '计划')}，批准执行，请继续推进。", immediate=app.is_running)
     elif act == "changes":
         app.input_buf.set_text(f"关于 {art.get('filename', '计划')}，请修改：")

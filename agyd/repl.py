@@ -58,6 +58,7 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
         "max_step": int(detail.get("max_step") or 0),
         "pending_approvals": list(detail.get("pending_approvals") or []),
         "active_question": detail.get("active_question"),
+        "answered_q_steps": set(),
         "artifacts": list(detail.get("artifacts") or []),
         "last_tool": "",
     }
@@ -78,7 +79,17 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
                                 print(f"\n\033[2m  ◌ 正在调用 {tool}…\033[0m", flush=True)
                             prev_ids = {a.get("id") for a in state["pending_approvals"]}
                             state["pending_approvals"] = list(data.get("pending_approvals") or [])
-                            state["active_question"] = data.get("active_question")
+                            aq = data.get("active_question")
+                            aq_step = int((aq or {}).get("step_index") or 0) if isinstance(aq, dict) else 0
+                            if (
+                                not isinstance(aq, dict)
+                                or aq.get("answered")
+                                or aq_step in state["answered_q_steps"]
+                                or (aq_step > 0 and state["max_step"] > aq_step)
+                            ):
+                                state["active_question"] = None
+                            else:
+                                state["active_question"] = aq
                             if "artifacts" in data:
                                 state["artifacts"] = list(data.get("artifacts") or [])
                             for apr in state["pending_approvals"]:
@@ -154,6 +165,11 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
                 formatted = format_question_answers(q["questions"], sels, cust)
                 if formatted:
                     client.send_message(conv_id, formatted, model=model)
+                    with state_lock:
+                        q_step = int(q.get("step_index") or 0)
+                        if q_step > 0:
+                            state["answered_q_steps"].add(q_step)
+                        state["active_question"] = None
                     print("✓ 已发送选择。")
                 continue
             if line == "/proceed":
