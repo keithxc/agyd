@@ -7,10 +7,14 @@ All conversations, transcripts, Git diffs, artifacts, and `PreToolUse` approvals
 ## Quick Start
 
 ```bash
-# 1. On mm4 (connects to http://127.0.0.1:8780 automatically)
-~/mygit/agyd/bin/agyd
+# 1. On mm4 directly (connects to local http://127.0.0.1:8780 automatically, zero config)
+agyd
 
-# 2. From mm1 / wsl / pk4 over Tailscale (persists to ~/.config/agyd/config.json, 0600)
+# 2. From wsl / mm1 / pk4 (recommended: run on mm4 over SSH — no hardcoded IP or remote config)
+ssh -t mm4 agyd
+# or: ssh mm4 -> agyd
+
+# 3. Optional: direct remote Hub mode over Tailscale (persists to ~/.config/agyd/config.json, 0600)
 agyd config --set-url http://<mm4-tailscale-ip>:8780 --set-token <your-larum-token>
 agyd doctor
 agyd
