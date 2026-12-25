@@ -9,12 +9,16 @@ import sys
 import threading
 import time
 import urllib.parse
+from pathlib import Path
 from typing import Any, Callable
 
 from .client import AgydAPIError, AgydClient
 from .config import save_config
 from .input_buf import MultiLineInput
+from .markdown import RichLine, Span
+from .media import ImagePreviewCache
 from .projects import (
+    AUTOMATIONS_GROUP_ID,
     DESKTOP_PERMISSION_PRESETS,
     OTHER_GROUP_ID,
     build_sidebar_rows,
@@ -45,7 +49,7 @@ from .tui_actions import (
     execute_command_or_send,
     resolve_pending_approval,
 )
-from .tui_popups import read_term_event, run_picker_modal
+from .tui_popups import read_term_event, run_image_modal, run_picker_modal
 from .tui_render import render_tui
 
 _BRACKETED_PASTE_ON = "\x1b[?2004h"
@@ -79,7 +83,9 @@ class AgydTUI:
         self.conversations: list[dict[str, Any]] = []
         self.sidebar_rows: list[dict[str, Any]] = []
         self.collapsed_groups: set[str] = (
-            set(client.config.collapsed_groups) if client.config.collapsed_groups is not None else {OTHER_GROUP_ID}
+            set(client.config.collapsed_groups)
+            if client.config.collapsed_groups is not None
+            else {AUTOMATIONS_GROUP_ID, OTHER_GROUP_ID}
         )
         self.sidebar_filter: str = ""
         self.active_id: str = ""
@@ -123,6 +129,8 @@ class AgydTUI:
         self.show_todo_expanded = bool(client.config.show_todo_expanded)
         self.select_mode = False
         self.copy_targets: dict[str, tuple[str, str]] = {}
+        self.image_cache = ImagePreviewCache()
+        self._image_lock = threading.Lock()
         self.chat_scroll = 0
         self.chat_max_scroll = 0
         self.pin_bottom = True
@@ -182,6 +190,80 @@ class AgydTUI:
             return 0
         finally:
             self._stop_sse()
+
+    def _image_base_dirs(self) -> list[Path]:
+        dirs: list[Path] = []
+        ws_path = str(self.detail.get("workspace_path") or "").strip()
+        if ws_path:
+            p = Path(ws_path).expanduser()
+            if p.is_dir():
+                dirs.append(p)
+        for art in self.artifacts:
+            ap = str(art.get("path") or "").strip()
+            if ap:
+                parent = Path(ap).expanduser().parent
+                if parent.is_dir() and parent not in dirs:
+                    dirs.append(parent)
+        return dirs
+
+    def _async_load_image(self, target: str) -> None:
+        with self._image_lock:
+            if not self.image_cache.mark_pending(target):
+                return
+        base_dirs = self._image_base_dirs()
+
+        def _job() -> None:
+            decoded = self.image_cache.load_sync(
+                target,
+                base_dirs=base_dirs,
+                fetch_remote=self.client.fetch_bytes,
+                max_px=240,
+            )
+            with self._image_lock:
+                self.image_cache.store_decoded(target, decoded)
+            self.events.put(("image_ready", target))
+
+        threading.Thread(target=_job, daemon=True).start()
+
+    def render_inline_image(self, target: str, caption: str, width: int) -> list[RichLine]:
+        """Render an embedded Markdown or uploaded image inline via Silex 2x2 quadrant glyphs."""
+        raw = (target or "").strip()
+        if not raw:
+            return []
+        clean_name = Path(raw.split("#", 1)[0].split("?", 1)[0]).name or caption or "image"
+        lbl_name = caption if (caption and caption != clean_name) else clean_name
+        if self.select_mode:
+            txt = f"[🖼 {lbl_name}]"
+            return [("muted", txt, [("muted", txt)])]
+
+        with self._image_lock:
+            loaded = self.image_cache.is_loaded(raw)
+            grid = self.image_cache.get_grid(raw, max_cols=max(12, min(width - 4, 62)), max_rows=14) if loaded else None
+
+        if not loaded:
+            self._async_load_image(raw)
+            txt = f"╭─ 🖼 {lbl_name} (正在加载终端预览…)"
+            return [("accent", txt, [("code_bar", "╭─ "), ("accent", f"🖼 {lbl_name}"), ("muted", " (正在加载终端预览…)")])]
+
+        if grid is None:
+            txt = f"[🖼 {lbl_name} — 无法加载预览]"
+            return [("muted", txt, [("muted", txt)])]
+
+        dim_s = f" {grid.src_width}×{grid.src_height}"
+        tag = f"img_preview:{raw}"
+        hdr_spans: list[Span] = [
+            ("code_bar", "╭─ "),
+            ("accent", f"🖼 {lbl_name}"),
+            ("muted", dim_s),
+            ("green", " [点击放大]"),
+        ]
+        out: list[RichLine] = [(tag, "".join(t for _, t in hdr_spans), hdr_spans)]
+        for row_spans in grid.span_rows:
+            line_spans: list[Span] = [("code_bar", "│ ")] + list(row_spans)
+            out.append((tag, "".join(t for _, t in line_spans), line_spans))
+        bot = "╰" + "─" * min(max(8, grid.cols + 2), max(8, width - 2))
+        out.append(("code_bar", bot, [("code_bar", bot)]))
+        return out
 
     def _set_toast(self, msg: str, seconds: float = 3.0) -> None:
         self.toast = msg
@@ -574,6 +656,9 @@ class AgydTUI:
                     self._set_toast(f"已加载 {len(fresh)} 条更早消息", 2.0)
                 else:
                     self.has_more = False
+            elif kind == "image_ready":
+                # Triggers clean re-render once an inline image finishes decoding off-thread.
+                pass
             elif kind == "older_err":
                 self._loading_older = False
                 self._set_toast(f"加载历史失败: {payload}", 3.5)
@@ -798,6 +883,19 @@ class AgydTUI:
             item = self.copy_targets.get(ckey)
             if item:
                 action_copy_text(self, item[0], item[1])
+        elif action == "img_preview":
+            raw_target = str(payload or "")
+            if raw_target:
+                sh, sw = stdscr.getmaxyx()
+                max_c = max(20, int(sw * 0.86) - 6)
+                max_r = max(8, int(sh * 0.84) - 5)
+                with self._image_lock:
+                    grid = self.image_cache.get_grid(raw_target, max_cols=max_c, max_rows=max_r)
+                if grid is not None:
+                    title = Path(raw_target.split("#", 1)[0].split("?", 1)[0]).name or "Image"
+                    run_image_modal(stdscr, title, grid)
+                else:
+                    self._set_toast("图片预览尚未就绪或无法解码", 2.5)
         elif action == "toggle_select_mode":
             self._toggle_select_mode()
         elif action == "quick_menu":

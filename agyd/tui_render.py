@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from . import __version__
-from .formatters import display_width, render_chat_lines, truncate_width
+from .formatters import display_width, render_chat_rows, truncate_width
 from .theme import (
     P_ACCENT,
     P_ACTIVE_ROW,
@@ -33,8 +33,24 @@ from .theme import (
     P_SEL_ROW,
     P_STATUS_MID,
     P_STATUS_SUB,
+    resolve_span_attr,
 )
 from .tui_popups import _safe_addstr
+
+
+def draw_spans(win: curses.window, y: int, x: int, max_w: int, spans: list[tuple[str, str]]) -> None:
+    """Render styled `(style_key, text)` spans horizontally across a curses row with clipping."""
+    cur_x = x
+    end_x = x + max(0, max_w)
+    for style, text in spans:
+        if not text or cur_x >= end_x:
+            break
+        rem = end_x - cur_x
+        piece = truncate_width(text, rem, ellipsis="") if display_width(text) > rem else text
+        if not piece:
+            break
+        _safe_addstr(win, y, cur_x, piece, resolve_span_attr(style))
+        cur_x += display_width(piece)
 
 
 def _add_hit(app: Any, y: int, x1: int, x2: int, action: str, payload: Any = None) -> None:
@@ -329,16 +345,17 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
 
     # ── 4) Chat Viewport ──
     app.copy_targets = {}
-    lines: list[tuple[str, str]] = []
+    lines: list[tuple[str, str, list[tuple[str, str]]]] = []
     if app.has_more and not app.select_mode:
-        lines.append(("load_more", "  [↑ 点击此处或输入 /more 加载更早历史消息]"))
+        lines.append(("load_more", "  [↑ 点击此处或输入 /more 加载更早历史消息]", []))
     lines.extend(
-        render_chat_lines(
+        render_chat_rows(
             app.messages,
             chat_w,
             show_thoughts=app.show_thoughts,
             expanded_thoughts=app.expanded_thoughts,
             copy_targets=None if app.select_mode else app.copy_targets,
+            image_renderer=getattr(app, "render_inline_image", None),
         )
     )
     now = time.monotonic()
@@ -347,7 +364,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     if app.is_running:
         run_sec = max(0.0, now - float(getattr(app, "run_started_at", 0.0) or now)) if getattr(app, "run_started_at", 0.0) > 0 else 0.0
         dur_s = f" ({int(run_sec)}s)" if run_sec >= 1.0 else ""
-        lines.append(("running", f"  ◌ AGY 正在{('调用 ' + app.active_tool) if app.active_tool else '思考'}…{dur_s}"))
+        lines.append(("running", f"  ◌ AGY 正在{('调用 ' + app.active_tool) if app.active_tool else '思考'}…{dur_s}", []))
     elif has_completed_cur:
         dur_s = str(comp.get("elapsed_str") or "")
         clk_s = str(comp.get("clock") or "")
@@ -355,12 +372,12 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         meta_txt = f" ({' · '.join(meta_parts)})" if meta_parts else ""
         if comp.get("is_error"):
             banner = f"  ─── ✖ 本轮执行出错{meta_txt} ───"
-            lines.append(("done_err", banner))
+            lines.append(("done_err", banner, []))
         else:
             banner = f"  ─── ✓ 本轮回复已完成{meta_txt} ───"
-            lines.append(("done_ok", banner))
+            lines.append(("done_ok", banner, []))
     if not lines:
-        lines = [("muted", "  暂无消息，在下方输入指令，或点击左侧项目 [+] 新建桌面对话。")]
+        lines = [("muted", "  暂无消息，在下方输入指令，或点击左侧项目 [+] 新建桌面对话。", [])]
 
     vis_h = max(1, body_bot - chat_top)
     max_scroll = max(0, len(lines) - vis_h)
@@ -394,7 +411,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         li = app.chat_scroll + i
         if li >= len(lines):
             break
-        tag, txt = lines[li]
+        tag, txt, spans = lines[li]
         ry = chat_top + i
         if tag.startswith("thought_toggle:"):
             mkey = tag.split(":", 1)[1]
@@ -403,11 +420,24 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             _add_hit(app, ry, chat_x, w - 1, "toggle_thought_item", mkey)
         elif tag.startswith(("copy_agy:", "copy_user:", "copy_code:")):
             kind_p, ckey = tag.split(":", 1)
-            base_tag = "agy_hdr" if kind_p == "copy_agy" else ("user_hdr" if kind_p == "copy_user" else "code_bar")
-            _safe_addstr(stdscr, ry, chat_x, txt, tag_attrs.get(base_tag, curses.color_pair(P_NORMAL)))
+            if spans:
+                draw_spans(stdscr, ry, chat_x, chat_w, spans)
+            else:
+                base_tag = "agy_hdr" if kind_p == "copy_agy" else ("user_hdr" if kind_p == "copy_user" else "code_bar")
+                _safe_addstr(stdscr, ry, chat_x, txt, tag_attrs.get(base_tag, curses.color_pair(P_NORMAL)))
             _add_hit(app, ry, chat_x, w - 1, "copy_target", ckey)
+        elif tag.startswith("img_preview:"):
+            raw_img = tag.split(":", 1)[1]
+            if spans:
+                draw_spans(stdscr, ry, chat_x, chat_w, spans)
+            else:
+                _safe_addstr(stdscr, ry, chat_x, txt, curses.color_pair(P_CYAN))
+            _add_hit(app, ry, chat_x, w - 1, "img_preview", raw_img)
         else:
-            _safe_addstr(stdscr, ry, chat_x, txt, tag_attrs.get(tag, curses.color_pair(P_NORMAL)))
+            if spans:
+                draw_spans(stdscr, ry, chat_x, chat_w, spans)
+            else:
+                _safe_addstr(stdscr, ry, chat_x, txt, tag_attrs.get(tag, curses.color_pair(P_NORMAL)))
             if tag == "load_more":
                 _add_hit(app, ry, chat_x, w - 1, "load_older", None)
             elif tag == "artifact":

@@ -562,3 +562,114 @@ def test_run_completion_indicators_active_and_background(tmp_path: Path, monkeyp
     assert "conv-bg" not in app.unread_done_ids
 
 
+def test_silex_markdown_spans_tables_alerts_and_code_highlight() -> None:
+    from agyd.markdown import highlight_code_line, parse_inline_spans, render_markdown_document
+
+    spans = parse_inline_spans("Check **bold**, `code`, ~~old~~, ==hi==, [app.py](file:///tmp/app.py), [web](https://example.com)")
+    joined_txt = "".join(t for _, t in spans)
+    assert "**" not in joined_txt and "`" not in joined_txt and "file://" not in joined_txt
+    styles = {st for st, _ in spans}
+    assert {"bold", "ic", "strike", "highlight", "file", "link"}.issubset(styles)
+
+    md = (
+        "# Title\n\n"
+        "> [!WARNING] Watch out\n"
+        "> Careful with **pipes**\n\n"
+        "- [x] Done task\n"
+        "- [ ] Open task\n\n"
+        "| Name | Status |\n"
+        "| --- | --- |\n"
+        "| `agyd` | **OK** |\n\n"
+        "```python\n"
+        "def run(n=42):\n"
+        "    # greet\n"
+        "    return 'ok'\n"
+        "```\n"
+    )
+    rows = render_markdown_document(md, width=64, copy_targets={}, msg_prefix="m1")
+    all_text = "\n".join(plain for _, plain, _ in rows)
+    assert "━━━" in all_text
+    assert "⚠ WARNING" in all_text
+    assert "☑ Done task" in all_text
+    assert "☐ Open task" in all_text
+    assert "┌" in all_text and "┼" in all_text and "└" in all_text
+    assert "**OK**" not in all_text and "`agyd`" not in all_text
+
+    toks = highlight_code_line("def foo(x=10): # note 'hi'", "python")
+    tok_styles = {st for st, _ in toks}
+    assert {"code_kw", "code_num", "code_comment"}.issubset(tok_styles)
+
+
+def test_quadrant_inline_image_decoder_and_markdown_embed(tmp_path: Path) -> None:
+    import struct
+    from agyd.markdown import render_markdown_document
+    from agyd.media import ImagePreviewCache, decode_image_bytes, render_quadrant_grid
+
+    # Construct a minimal 4x4 24-bit top-down BMP: top 2 rows bright red, bottom 2 rows bright blue
+    w, h = 4, 4
+    row_stride = ((w * 3 + 3) // 4) * 4
+    pixel_data = bytearray()
+    for y in range(h):
+        bgr = bytes([0, 0, 255]) if y < 2 else bytes([255, 0, 0])
+        row = bgr * w + b"\x00" * (row_stride - w * 3)
+        pixel_data.extend(row)
+    file_size = 54 + len(pixel_data)
+    bmp_header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
+    dib_header = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 24, 0, len(pixel_data), 2835, 2835, 0, 0)
+    bmp_bytes = bmp_header + dib_header + bytes(pixel_data)
+
+    img_file = tmp_path / "split.bmp"
+    img_file.write_bytes(bmp_bytes)
+
+    decoded = decode_image_bytes(bmp_bytes)
+    assert decoded is not None and decoded.width == 4 and decoded.height == 4
+
+    grid = render_quadrant_grid(decoded, max_cols=8, max_rows=2)
+    assert grid.rows >= 2 and grid.cols >= 4
+    all_styles = [st for r in grid.span_rows for st, _ in r]
+    assert all(st.startswith("px:") for st in all_styles)
+    assert len(set(all_styles)) >= 2  # Distinct red vs blue xterm-256 cells
+
+    cache = ImagePreviewCache()
+    loaded = cache.load_sync(str(img_file))
+    assert loaded is not None
+    rendered = render_markdown_document(
+        f"Look:\n![demo]({img_file})\n",
+        width=48,
+        image_renderer=lambda u, alt, mw: [
+            (f"img_preview:{u}", f"🖼 {alt}", [("accent", f"🖼 {alt}")]),
+            *[(f"img_preview:{u}", "".join(t for _, t in r), r) for r in (cache.get_grid(u, 16, 4).span_rows if cache.get_grid(u, 16, 4) else [])],
+        ],
+    )
+    assert any(tag.startswith("img_preview:") for tag, _, _ in rendered)
+
+
+def test_automations_and_other_folders_are_separated() -> None:
+    from agyd.projects import AUTOMATIONS_GROUP_ID, OTHER_GROUP_ID, build_sidebar_rows
+
+    projects = [
+        {"id": "p-app", "name": "agyd", "is_git": True, "is_system": False},
+        {"id": "p-auto", "name": "daily-x-ops-radar", "is_git": False, "is_system": True},
+        {"id": "outside-of-project", "name": "Outside of Project", "is_git": False, "is_system": True},
+    ]
+    convs = [
+        {"id": "c-proj", "title": "Fix TUI", "project_id": "p-app", "updated_at": "2026-12-25T10:00:00Z"},
+        {"id": "c-auto1", "title": "X Ops", "project_id": "p-auto", "workspace_label": "daily-x-ops-radar", "updated_at": "2026-12-25T09:00:00Z"},
+        {"id": "c-auto2", "title": "Run the scheduled Daily Social Matrix", "project_id": "", "workspace_label": "mygit", "updated_at": "2026-12-25T08:00:00Z"},
+        {"id": "c-other", "title": "Quick ad-hoc question", "project_id": "", "workspace_label": "", "updated_at": "2026-12-25T07:00:00Z"},
+    ]
+    rows = build_sidebar_rows(convs, projects, set())
+    groups = {r["group_id"]: r for r in rows if r["kind"] == "group"}
+    assert "p-app" in groups
+    assert AUTOMATIONS_GROUP_ID in groups and groups[AUTOMATIONS_GROUP_ID]["label"] == "自动化"
+    assert groups[AUTOMATIONS_GROUP_ID]["count"] == 2
+    assert OTHER_GROUP_ID in groups and groups[OTHER_GROUP_ID]["label"] == "其他"
+    assert groups[OTHER_GROUP_ID]["count"] == 1
+
+    auto_cids = [r["conv"]["id"] for r in rows if r["kind"] == "conv" and r["group_id"] == AUTOMATIONS_GROUP_ID]
+    other_cids = [r["conv"]["id"] for r in rows if r["kind"] == "conv" and r["group_id"] == OTHER_GROUP_ID]
+    assert set(auto_cids) == {"c-auto1", "c-auto2"}
+    assert other_cids == ["c-other"]
+
+
+

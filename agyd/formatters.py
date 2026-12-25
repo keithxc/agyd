@@ -5,6 +5,8 @@ from __future__ import annotations
 import unicodedata
 from typing import Any
 
+from .markdown import ImageRenderer, RichLine, Span, render_blocks_rich
+
 
 def char_width(ch: str) -> int:
     if not ch or ord(ch) < 32 or ord(ch) == 127:
@@ -95,75 +97,35 @@ def _render_blocks(
     *,
     copy_targets: dict[str, tuple[str, str]] | None = None,
     msg_prefix: str = "",
-) -> list[tuple[str, str]]:
-    lines: list[tuple[str, str]] = []
-    if not blocks:
-        for wl in wrap_cjk(fallback_text, width):
-            lines.append(("body", wl))
-        return lines
-
-    code_idx = 0
-    for blk in blocks:
-        kind = str(blk.get("kind") or "paragraph")
-        text = str(blk.get("text") or "")
-        if kind == "heading":
-            lvl = int(blk.get("level") or 3)
-            prefix = "#" * min(3, max(1, lvl)) + " "
-            for wl in wrap_cjk(prefix + text, width):
-                lines.append(("heading", wl))
-        elif kind == "hr":
-            lines.append(("muted", "─" * min(width, 48)))
-        elif kind == "quote":
-            for wl in wrap_cjk(text, max(8, width - 3)):
-                lines.append(("muted", "│ " + wl))
-        elif kind == "list":
-            ordered = bool(blk.get("ordered"))
-            for i, item in enumerate(blk.get("items") or [], start=1):
-                bullet = f"{i}. " if ordered else "• "
-                wrapped = wrap_cjk(str(item), max(8, width - len(bullet)))
-                for j, wl in enumerate(wrapped):
-                    pad = bullet if j == 0 else (" " * len(bullet))
-                    lines.append(("body", pad + wl))
-        elif kind == "code":
-            code_idx += 1
-            lang = str(blk.get("lang") or "code")
-            ckey = f"{msg_prefix}:code:{code_idx}"
-            if copy_targets is not None and text.strip():
-                copy_targets[ckey] = (f"代码块 ({lang})", text)
-                copy_lbl = " [复制代码]"
-                bar_tag = f"copy_code:{ckey}"
-            else:
-                copy_lbl = ""
-                bar_tag = "code_bar"
-            dash_n = max(2, min(32, width - len(lang) - display_width(copy_lbl) - 6))
-            lines.append((bar_tag, f"╭─ {lang} " + "─" * dash_n + copy_lbl))
-            for cl in text.splitlines()[:120]:
-                for wl in wrap_cjk(cl, max(8, width - 3)):
-                    lines.append(("code", "│ " + wl))
-            lines.append(("code_bar", "╰" + "─" * max(4, min(44, width - 2))))
-        elif kind == "images":
-            imgs = blk.get("items") or []
-            if imgs:
-                lines.append(("accent", f"[附图 ×{len(imgs)} — 可在桌面端或移动端查看]"))
-        else:
-            for wl in wrap_cjk(text, width):
-                lines.append(("body", wl))
-    return lines
+    image_renderer: ImageRenderer | None = None,
+) -> list[RichLine]:
+    return render_blocks_rich(
+        blocks,
+        fallback_text,
+        width,
+        copy_targets=copy_targets,
+        msg_prefix=msg_prefix,
+        image_renderer=image_renderer,
+    )
 
 
-def render_chat_lines(
+def render_chat_rows(
     messages: list[dict[str, Any]],
     width: int,
     *,
     show_thoughts: bool = False,
     expanded_thoughts: set[str] | None = None,
     copy_targets: dict[str, tuple[str, str]] | None = None,
-) -> list[tuple[str, str]]:
-    """Convert AGY transcript messages into styled `(tag, line)` rows for the TUI viewport."""
-    out: list[tuple[str, str]] = []
+    image_renderer: ImageRenderer | None = None,
+) -> list[RichLine]:
+    """Convert AGY transcript messages into styled `(tag, plain, spans)` rows for the TUI viewport."""
+    out: list[RichLine] = []
     inner_w = max(16, width - 2)
     last_date = ""
     exp_set = expanded_thoughts or set()
+
+    def _emit_flat(tag: str, text: str, style: str = "") -> None:
+        out.append((tag, text, [(style or tag, text)] if style else []))
 
     def _emit_thought_block(
         msg_key: str,
@@ -186,18 +148,18 @@ def render_chat_lines(
         label = " · ".join(parts) if parts else "处理中"
         hint = " [点击收起]" if is_open else " [点击展开 / ^R]"
         tag = f"thought_toggle:{msg_key}"
-        out.append((tag, truncate_width(f"  {arrow} {title_prefix}{label}{hint}", inner_w)))
+        _emit_flat(tag, truncate_width(f"  {arrow} {title_prefix}{label}{hint}", inner_w))
         if is_open:
             for det in tool_details[:10]:
                 line = f"    │ ⚙ {det.get('name', '')}: {det.get('summary', '')}"
-                out.append(("thought_body", truncate_width(line, inner_w)))
+                _emit_flat("thought_body", truncate_width(line, inner_w))
             if thinking:
                 if tool_details:
-                    out.append(("muted", "    │ " + "┄" * min(36, max(8, inner_w - 8))))
+                    _emit_flat("muted", "    │ " + "┄" * min(36, max(8, inner_w - 8)))
                 for wl in wrap_cjk(thinking[:2400], max(10, inner_w - 6)):
-                    out.append(("thought_body", "    │ " + wl))
+                    _emit_flat("thought_body", "    │ " + wl)
             if live and not tool_details and not thinking:
-                out.append(("thought_body", "    │ 正在思考…"))
+                _emit_flat("thought_body", "    │ 正在思考…")
 
     for idx_m, msg in enumerate(messages):
         role = str(msg.get("role") or "")
@@ -224,13 +186,13 @@ def render_chat_lines(
                 fname = str(art.get("filename") or "artifact.md")
                 req_fb = bool(art.get("request_feedback"))
                 badge = " [待批准 · 点此或 ^A]" if req_fb else " [点此或 ^A 预览]"
-                out.append(("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w)))
+                _emit_flat("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w))
             continue
         date_lbl = str(msg.get("date_label") or "")
         if date_lbl and date_lbl != last_date:
             last_date = date_lbl
             pad = max(2, (inner_w - display_width(date_lbl) - 4) // 2)
-            out.append(("muted", " " * pad + f"── {date_lbl} ──"))
+            _emit_flat("muted", " " * pad + f"── {date_lbl} ──")
 
         tlabel = str(msg.get("time_label") or "")
         if role == "user":
@@ -239,22 +201,22 @@ def render_chat_lines(
             hdr = f"▸ 你  {tlabel}".strip()
             if copy_targets is not None and u_text.strip():
                 copy_targets[ukey] = ("我的消息", u_text)
-                out.append((f"copy_user:{ukey}", f"{hdr}  [复制]"))
+                _emit_flat(f"copy_user:{ukey}", f"{hdr}  [复制]")
             else:
-                out.append(("user_hdr", hdr))
+                _emit_flat("user_hdr", hdr)
             for wl in wrap_cjk(u_text, max(10, inner_w - 2)):
-                out.append(("user_body", "  " + wl))
-            out.append(("body", ""))
+                _emit_flat("user_body", "  " + wl)
+            _emit_flat("body", "")
             continue
 
         if role == "error":
             code = msg.get("error_code")
             hdr = f"✖ 执行出错 ({code})  {tlabel}" if code else f"✖ 执行出错  {tlabel}"
-            out.append(("error", hdr))
+            _emit_flat("error", hdr)
             for wl in wrap_cjk(str(msg.get("text") or "未知错误"), max(10, inner_w - 2)):
-                out.append(("error", "  " + wl))
-            out.append(("muted", "  [输入 /retry 重试上一条]"))
-            out.append(("body", ""))
+                _emit_flat("error", "  " + wl)
+            _emit_flat("muted", "  [输入 /retry 重试上一条]")
+            _emit_flat("body", "")
             continue
 
         # Assistant turn
@@ -269,9 +231,9 @@ def render_chat_lines(
         akey = f"agy:{step_id}:{idx_m}"
         if copy_targets is not None and text.strip():
             copy_targets[akey] = ("AGY 回复", text)
-            out.append((f"copy_agy:{akey}", " ".join(hdr_bits) + "  [复制]"))
+            _emit_flat(f"copy_agy:{akey}", " ".join(hdr_bits) + "  [复制]")
         else:
-            out.append(("agy_hdr", " ".join(hdr_bits)))
+            _emit_flat("agy_hdr", " ".join(hdr_bits))
 
         tool_cnt = int(msg.get("tool_count") or 0)
         tools = msg.get("tools") or []
@@ -289,30 +251,59 @@ def render_chat_lines(
             )
 
         if text or blocks:
-            for tag, ln in _render_blocks(
-                blocks, text, max(12, inner_w - 2), copy_targets=copy_targets, msg_prefix=akey
+            for tag, ln, spans in _render_blocks(
+                blocks,
+                text,
+                max(12, inner_w - 2),
+                copy_targets=copy_targets,
+                msg_prefix=akey,
+                image_renderer=image_renderer,
             ):
-                out.append((tag, "  " + ln))
+                indented_spans: list[Span] = [("body", "  ")] + list(spans) if spans else []
+                out.append((tag, "  " + ln, indented_spans))
 
         for art in msg.get("artifacts") or []:
             fname = str(art.get("filename") or "artifact.md")
             req_fb = bool(art.get("request_feedback"))
             badge = " [待批准 · 点此或 ^A]" if req_fb else " [点此或 ^A 预览]"
-            out.append(("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w)))
+            _emit_flat("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w))
             if art.get("summary"):
-                out.append(("muted", truncate_width(f"     {art['summary']}", inner_w)))
+                _emit_flat("muted", truncate_width(f"     {art['summary']}", inner_w))
 
         ask = msg.get("ask_questions")
         if isinstance(ask, dict) and ask.get("questions"):
             answered = bool(ask.get("answered"))
             tag = "muted" if answered else "ask_card"
             label = "✓ 已回复选择" if answered else "❓ AGY 等待你选择 · 点此或按 ^Y / /ask 弹窗选择"
-            out.append((tag, truncate_width(f"  {label}", inner_w)))
+            _emit_flat(tag, truncate_width(f"  {label}", inner_w))
             for qi, q in enumerate(ask["questions"], start=1):
-                out.append((tag, truncate_width(f"     {qi}. {q.get('question', '')}", inner_w)))
+                _emit_flat(tag, truncate_width(f"     {qi}. {q.get('question', '')}", inner_w))
                 for oi, opt in enumerate(q.get("options") or [], start=1):
-                    out.append(("muted", truncate_width(f"        ({oi}) {opt}", inner_w)))
+                    _emit_flat("muted", truncate_width(f"        ({oi}) {opt}", inner_w))
 
-        out.append(("body", ""))
+        _emit_flat("body", "")
 
     return out
+
+
+def render_chat_lines(
+    messages: list[dict[str, Any]],
+    width: int,
+    *,
+    show_thoughts: bool = False,
+    expanded_thoughts: set[str] | None = None,
+    copy_targets: dict[str, tuple[str, str]] | None = None,
+    image_renderer: ImageRenderer | None = None,
+) -> list[tuple[str, str]]:
+    """Backward-compatible wrapper returning plain `(tag, line)` pairs for tests & simple consumers."""
+    return [
+        (tag, plain)
+        for tag, plain, _ in render_chat_rows(
+            messages,
+            width,
+            show_thoughts=show_thoughts,
+            expanded_thoughts=expanded_thoughts,
+            copy_targets=copy_targets,
+            image_renderer=image_renderer,
+        )
+    ]

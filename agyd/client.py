@@ -302,3 +302,17 @@ class AgydClient:
                     data_lines.append(val)
         finally:
             _force_close()
+
+    def fetch_bytes(self, path_or_url: str, *, timeout: float = 8.0, max_bytes: int = 25 * 1024 * 1024) -> bytes | None:
+        """Download binary asset (e.g. `/api/v1/agy/uploads/...`) from the Hub with auth headers."""
+        raw = (path_or_url or "").strip()
+        if not raw:
+            return None
+        url = raw if raw.startswith(("http://", "https://")) else f"{self.config.base_url}/{raw.lstrip('/')}"
+        req = urllib.request.Request(url, headers=self._headers(accept="*/*"), method="GET")
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                data = resp.read(max_bytes + 1)
+                return data if len(data) <= max_bytes else None
+        except Exception:
+            return None

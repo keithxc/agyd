@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .formatters import char_width, display_width, format_question_answers, truncate_width, wrap_cjk
+from .markdown import ImageRenderer, render_markdown_document
 from .theme import (
     P_ACCENT,
     P_AMBER,
@@ -24,6 +25,7 @@ from .theme import (
     P_NORMAL,
     P_RED,
     P_SEL_ROW,
+    resolve_span_attr,
 )
 
 WHEEL_UP = getattr(curses, "BUTTON4_PRESSED", 0x10000)
@@ -938,30 +940,88 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
                 return ans
 
 
+def _draw_modal_spans(win: curses.window, y: int, x: int, max_w: int, spans: list[tuple[str, str]]) -> None:
+    cur_x = x
+    end_x = x + max(0, max_w)
+    for style, text in spans:
+        if not text or cur_x >= end_x:
+            break
+        rem = end_x - cur_x
+        piece = truncate_width(text, rem, ellipsis="") if display_width(text) > rem else text
+        if not piece:
+            break
+        _safe_addstr(win, y, cur_x, piece, resolve_span_attr(style))
+        cur_x += display_width(piece)
+
+
+def run_image_modal(stdscr: curses.window, title: str, grid: Any) -> None:
+    """Full-size terminal lightbox for a rendered Silex 2x2 Quadrant image grid."""
+    curses.curs_set(0)
+    while True:
+        dim_s = f" ({grid.src_width}×{grid.src_height})" if getattr(grid, "src_width", 0) else ""
+        win, my, mx = _make_modal(
+            stdscr,
+            0.88,
+            0.90,
+            f"🖼 {title}{dim_s}",
+            "Esc / q / 任意键或点击 [✕] 关闭",
+            border_pair=P_CYAN,
+        )
+        mh, mw = win.getmaxyx()
+        rows = list(getattr(grid, "span_rows", []) or [])
+        vis_h = max(2, mh - 4)
+        vis_w = max(8, mw - 4)
+        top_pad = max(0, (vis_h - len(rows)) // 2)
+        left_pad = max(0, (vis_w - int(getattr(grid, "cols", 0) or 0)) // 2)
+        for idx, row_spans in enumerate(rows[:vis_h]):
+            _draw_modal_spans(win, 2 + top_pad + idx, 2 + left_pad, vis_w - left_pad, row_spans)
+        win.refresh()
+        ev, val = read_term_event(win)
+        if ev == "NONE":
+            continue
+        if ev == "ESC":
+            return
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "left":
+                rel_y, rel_x = cy - my, cx - mx
+                if _is_close_click(rel_y, rel_x, mh, mw) or rel_y < 0 or rel_x < 0 or rel_y >= mh or rel_x >= mw:
+                    return
+            continue
+        if ev == "KEY":
+            if val == curses.KEY_RESIZE:
+                curses.update_lines_cols()
+                continue
+            return
+
+
 def run_artifact_modal(
     stdscr: curses.window,
     filename: str,
     content: str,
     *,
     request_feedback: bool = False,
+    image_renderer: ImageRenderer | None = None,
 ) -> str | None:
-    """Scrollable Artifact viewer with mouse wheel & clickable Proceed button."""
+    """Scrollable rich-Markdown Artifact viewer with mouse wheel, inline images & Proceed button."""
     curses.curs_set(0)
     scroll = 0
     while True:
         footer = "[p]批准执行(Proceed) · [c]提修改意见 · 滚轮/↑↓翻页 · Esc关闭" if request_feedback else "滚轮/↑↓/PgUp/PgDn 翻页 · Esc 关闭"
         win, my, mx = _make_modal(stdscr, 0.84, 0.88, f"📄 {filename}", footer, border_pair=P_CYAN)
         mh, mw = win.getmaxyx()
-        lines = wrap_cjk(content, mw - 5)
+        rich_lines = render_markdown_document(content, max(16, mw - 5), image_renderer=image_renderer)
         vis_h = max(4, mh - (6 if request_feedback else 4))
-        max_scroll = max(0, len(lines) - vis_h)
+        max_scroll = max(0, len(rich_lines) - vis_h)
         scroll = max(0, min(scroll, max_scroll))
         for i in range(vis_h):
-            if scroll + i >= len(lines):
+            if scroll + i >= len(rich_lines):
                 break
-            ln = lines[scroll + i]
-            attr = curses.color_pair(P_CYAN) | curses.A_BOLD if ln.startswith("#") else curses.color_pair(P_NORMAL)
-            _safe_addstr(win, 2 + i, 2, ln, attr)
+            _, plain, spans = rich_lines[scroll + i]
+            if spans:
+                _draw_modal_spans(win, 2 + i, 2, mw - 4, spans)
+            else:
+                _safe_addstr(win, 2 + i, 2, plain, curses.color_pair(P_NORMAL))
         btn_y = mh - 3
         btn_zones: list[tuple[int, int, str]] = []
         if request_feedback:

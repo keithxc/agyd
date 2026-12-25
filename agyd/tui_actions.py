@@ -494,6 +494,7 @@ def action_artifacts(
         str(doc.get("filename") or art.get("filename") or "artifact.md"),
         str(doc.get("content") or ""),
         request_feedback=bool(art.get("request_feedback")),
+        image_renderer=getattr(app, "render_inline_image", None),
     )
     if act == "proceed":
         app._async_send(f"已审阅 {art.get('filename', '计划')}，批准执行，请继续推进。", immediate=app.is_running)

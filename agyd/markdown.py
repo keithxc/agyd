@@ -1,0 +1,737 @@
+"""Lightweight Silex-inspired Markdown span renderer for agyd terminal TUI.
+
+Provides zero-dependency rich terminal Markdown rendering:
+- Inline styled spans (**bold**, *italic*, `code`, ~~strike~~, ==highlight==, [links](url), file:// chips)
+- Span-aware word + CJK wrapping (never breaks formatting across soft wraps or splits Latin words)
+- Unicode box-drawing tables with CJK-aware column alignment and inline cell formatting
+- Task lists (☑ / ☐), hanging-indent bullets/numbers, thick `▎` blockquotes & GitHub alerts
+- Lightweight syntax highlighting inside fenced code blocks
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable
+
+# Span = (style_key, text)
+Span = tuple[str, str]
+# RichLine = (action_tag, plain_text, spans)
+RichLine = tuple[str, str, list[Span]]
+
+_ALERT_RE = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$", re.IGNORECASE)
+_ALERT_META: dict[str, tuple[str, str, str]] = {
+    "NOTE": ("alert_note", "ℹ NOTE", "accent"),
+    "TIP": ("alert_tip", "✦ TIP", "green"),
+    "IMPORTANT": ("alert_imp", "◈ IMPORTANT", "purple"),
+    "WARNING": ("alert_warn", "⚠ WARNING", "amber"),
+    "CAUTION": ("alert_err", "✖ CAUTION", "red"),
+}
+
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+_HR_RE = re.compile(r"^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
+_TASK_RE = re.compile(r"^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$")
+_UL_RE = re.compile(r"^(\s*)[-*+•]\s+(.*)$")
+_OL_RE = re.compile(r"^(\s*)(\d+)\.\s+(.*)$")
+_QUOTE_RE = re.compile(r"^>\s?(.*)$")
+_MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+ImageRenderer = Callable[[str, str, int], list[RichLine]]
+
+_CODE_KEYWORDS = frozenset(
+    {
+        "def", "class", "return", "import", "from", "as", "if", "elif", "else", "for", "while",
+        "try", "except", "finally", "with", "yield", "lambda", "pass", "break", "continue",
+        "async", "await", "raise", "assert", "in", "not", "and", "or", "is", "None", "True", "False",
+        "const", "let", "var", "function", "export", "default", "interface", "type", "new", "throw",
+        "catch", "switch", "case", "null", "undefined", "true", "false",
+        "fn", "pub", "struct", "enum", "impl", "trait", "match", "use", "mod", "mut", "self", "Self",
+        "int", "void", "bool", "char", "float", "double", "auto", "static", "extern", "include",
+        "package", "func", "defer", "go", "chan", "select", "range", "map",
+        "then", "fi", "do", "done", "esac", "local", "echo", "exit", "sudo", "ssh", "git",
+    }
+)
+_CODE_TOK_RE = re.compile(
+    r"(?P<comment>(?://|#).*$)"
+    r"|(?P<str>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+    r"|(?P<num>\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b)"
+    r"|(?P<ident>\b[A-Za-z_][A-Za-z0-9_]*\b)"
+)
+
+
+def _ch_width(ch: str) -> int:
+    if not ch or ord(ch) < 32 or ord(ch) == 127:
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _disp_width(text: str) -> int:
+    return sum(_ch_width(c) for c in (text or ""))
+
+
+def _push_span(dst: list[Span], style: str, text: str) -> None:
+    if not text:
+        return
+    if dst and dst[-1][0] == style:
+        dst[-1] = (style, dst[-1][1] + text)
+    else:
+        dst.append((style, text))
+
+
+def _combine_style(base: str, mod: str) -> str:
+    """Merge inline emphasis with block base style while keeping curses lookup simple."""
+    if mod in ("ic", "file", "link", "strike", "highlight", "muted"):
+        return mod
+    if mod == "bold":
+        if base in ("heading_h1", "heading_h2", "heading_h3", "bold"):
+            return base
+        if base == "quote_body":
+            return "quote_bold"
+        return "bold"
+    if mod == "italic":
+        if base in ("bold", "heading_h1", "heading_h2", "heading_h3"):
+            return base
+        return "italic"
+    return mod
+
+
+def parse_inline_spans(text: str, base_style: str = "body", _depth: int = 0) -> list[Span]:
+    """Parse inline Markdown into merged `(style, text)` spans (modeled on Silex cli_doc_markdown)."""
+    s = text or ""
+    out: list[Span] = []
+    n = len(s)
+    i = 0
+    plain_start = 0
+
+    def _flush(to: int) -> None:
+        if to > plain_start:
+            _push_span(out, base_style, s[plain_start:to])
+
+    while i < n:
+        ch = s[i]
+
+        # Image or link: ![alt](url) or [label](url)
+        is_img = ch == "!" and i + 1 < n and s[i + 1] == "["
+        is_link = (not is_img) and ch == "["
+        if is_img or is_link:
+            open_idx = i + 2 if is_img else i + 1
+            rb = s.find("]", open_idx)
+            if rb != -1 and rb + 1 < n and s[rb + 1] == "(":
+                rp = s.find(")", rb + 2)
+                if rp != -1:
+                    _flush(i)
+                    label = s[open_idx:rb].strip()
+                    url = s[rb + 2 : rp].strip()
+                    if is_img:
+                        shown = label or Path(url).name or "image"
+                        _push_span(out, "muted", f"[IMG: {shown}]")
+                    elif url.startswith("file://"):
+                        short_path = url[7:].split("#", 1)[0]
+                        shown = label or Path(short_path).name or short_path
+                        _push_span(out, "file", shown)
+                    elif url.startswith(("http://", "https://")):
+                        shown = label or url
+                        _push_span(out, "link", f"{shown} ↗" if label and not label.endswith("↗") else shown)
+                    else:
+                        _push_span(out, "link", label or url)
+                    i = rp + 1
+                    plain_start = i
+                    continue
+
+        # Inline code: `...`
+        if ch == "`":
+            close = s.find("`", i + 1)
+            if close > i + 1:
+                _flush(i)
+                _push_span(out, "ic", s[i + 1 : close])
+                i = close + 1
+                plain_start = i
+                continue
+
+        # Bold: **...** or __...__
+        if i + 1 < n and ((ch == "*" and s[i + 1] == "*") or (ch == "_" and s[i + 1] == "_")):
+            delim = s[i : i + 2]
+            close = s.find(delim, i + 2)
+            if close > i + 2:
+                _flush(i)
+                inner = s[i + 2 : close]
+                bst = _combine_style(base_style, "bold")
+                if _depth < 3:
+                    for st, tx in parse_inline_spans(inner, bst, _depth + 1):
+                        _push_span(out, st, tx)
+                else:
+                    _push_span(out, bst, inner)
+                i = close + 2
+                plain_start = i
+                continue
+
+        # Highlight: ==...==
+        if i + 1 < n and ch == "=" and s[i + 1] == "=":
+            close = s.find("==", i + 2)
+            if close > i + 2:
+                _flush(i)
+                inner = s[i + 2 : close]
+                if _depth < 3:
+                    for st, tx in parse_inline_spans(inner, "highlight", _depth + 1):
+                        _push_span(out, st, tx)
+                else:
+                    _push_span(out, "highlight", inner)
+                i = close + 2
+                plain_start = i
+                continue
+
+        # Strikethrough: ~~...~~
+        if i + 1 < n and ch == "~" and s[i + 1] == "~":
+            close = s.find("~~", i + 2)
+            if close > i + 2:
+                _flush(i)
+                inner = s[i + 2 : close]
+                if _depth < 3:
+                    for st, tx in parse_inline_spans(inner, "strike", _depth + 1):
+                        _push_span(out, st, tx)
+                else:
+                    _push_span(out, "strike", inner)
+                i = close + 2
+                plain_start = i
+                continue
+
+        # Italic: *...* (single asterisk not bordered by space or another asterisk)
+        if ch == "*" and i + 1 < n and s[i + 1] not in (" ", "*", "\t"):
+            close = s.find("*", i + 1)
+            if close > i + 1 and s[close - 1] not in (" ", "\t"):
+                _flush(i)
+                inner = s[i + 1 : close]
+                ist = _combine_style(base_style, "italic")
+                if _depth < 3:
+                    for st, tx in parse_inline_spans(inner, ist, _depth + 1):
+                        _push_span(out, st, tx)
+                else:
+                    _push_span(out, ist, inner)
+                i = close + 1
+                plain_start = i
+                continue
+
+        i += 1
+
+    _flush(n)
+    return out or [(base_style, "")]
+
+
+def wrap_spans(
+    spans: list[Span],
+    width: int,
+    *,
+    first_prefix: list[Span] | None = None,
+    cont_prefix: list[Span] | None = None,
+) -> list[list[Span]]:
+    """Wrap styled spans cleanly to column width (Latin words intact, CJK breaks on any glyph)."""
+    f_pfx = list(first_prefix or [])
+    c_pfx = list(cont_prefix if cont_prefix is not None else f_pfx)
+    pfx_w = max(sum(_disp_width(t) for _, t in f_pfx), sum(_disp_width(t) for _, t in c_pfx))
+    wrap_w = max(8, width - pfx_w)
+
+    rows: list[list[Span]] = []
+    cur: list[Span] = list(f_pfx)
+    cur_w = 0
+
+    def _newline() -> None:
+        nonlocal cur, cur_w
+        rows.append(cur)
+        cur = list(c_pfx)
+        cur_w = 0
+
+    def _emit(style: str, chunk: str, cw: int) -> None:
+        nonlocal cur_w
+        if cur_w + cw > wrap_w and cur_w > 0:
+            _newline()
+            if chunk == " ":
+                return
+        _push_span(cur, style, chunk)
+        cur_w += cw
+
+    for style, text in spans:
+        if not text:
+            continue
+        j = 0
+        ln = len(text)
+        while j < ln:
+            ch = text[j]
+            if ch == "\n":
+                _newline()
+                j += 1
+                continue
+            if ch == "\t":
+                _emit(style, "  ", 2)
+                j += 1
+                continue
+            oc = ord(ch)
+            # Group contiguous printable ASCII non-space characters so English words don't split mid-word
+            if 0x20 < oc < 0x7F:
+                end = j + 1
+                while end < ln and 0x20 < ord(text[end]) < 0x7F:
+                    end += 1
+                word = text[j:end]
+                ww = end - j
+                if ww <= wrap_w:
+                    _emit(style, word, ww)
+                    j = end
+                    continue
+            _emit(style, ch, _ch_width(ch))
+            j += 1
+
+    rows.append(cur)
+    return rows
+
+
+def highlight_code_line(line: str, lang: str = "") -> list[Span]:
+    """Fast zero-dependency syntax tokenizer for code fences."""
+    low = (lang or "").strip().lower()
+    if low in ("text", "txt", "plain", "diff"):
+        return [("code", line)]
+    out: list[Span] = []
+    pos = 0
+    for m in _CODE_TOK_RE.finditer(line):
+        if m.start() > pos:
+            _push_span(out, "code", line[pos : m.start()])
+        kind = m.lastgroup or ""
+        tok = m.group(0)
+        if kind == "comment":
+            # Avoid treating `#include` or URL `#anchor` in non-hash languages unless space/start precedes `#`
+            if tok.startswith("#") and m.start() > 0 and line[m.start() - 1] not in (" ", "\t"):
+                _push_span(out, "code", tok)
+            else:
+                _push_span(out, "code_comment", tok)
+        elif kind == "str":
+            _push_span(out, "code_str", tok)
+        elif kind == "num":
+            _push_span(out, "code_num", tok)
+        elif kind == "ident":
+            _push_span(out, "code_kw" if tok in _CODE_KEYWORDS else "code", tok)
+        pos = m.end()
+    if pos < len(line):
+        _push_span(out, "code", line[pos:])
+    return out or [("code", "")]
+
+
+def _is_table_row(trimmed: str) -> bool:
+    return len(trimmed) >= 3 and "|" in trimmed
+
+
+def _is_table_sep(trimmed: str) -> bool:
+    if not _is_table_row(trimmed):
+        return False
+    has_dash = False
+    for ch in trimmed:
+        if ch == "-":
+            has_dash = True
+        elif ch not in ("|", ":", " ", "\t"):
+            return False
+    return has_dash
+
+
+def _split_table_cells(line: str) -> list[str]:
+    t = line.strip()
+    if t.startswith("|"):
+        t = t[1:]
+    if t.endswith("|"):
+        t = t[:-1]
+    return [cell.strip() for cell in t.split("|")]
+
+
+def _clip_spans_to_width(spans: list[Span], max_cols: int) -> tuple[list[Span], int]:
+    """Clip a span list cleanly to `max_cols`, returning `(clipped_spans, actual_width)`."""
+    if max_cols <= 0:
+        return [], 0
+    total_w = sum(_disp_width(t) for _, t in spans)
+    if total_w <= max_cols:
+        return list(spans), total_w
+    limit = max(0, max_cols - 1)
+    out: list[Span] = []
+    cur_w = 0
+    for st, tx in spans:
+        buf: list[str] = []
+        for ch in tx:
+            cw = _ch_width(ch)
+            if cur_w + cw > limit:
+                if buf:
+                    _push_span(out, st, "".join(buf))
+                _push_span(out, "muted", "…")
+                return out, cur_w + 1
+            buf.append(ch)
+            cur_w += cw
+        if buf:
+            _push_span(out, st, "".join(buf))
+    return out, cur_w
+
+
+def _render_table(rows_raw: list[list[str]], width: int) -> list[RichLine]:
+    """Draw a clean Unicode box table (modeled on Silex cli_doc_markdown)."""
+    num_cols = max((len(r) for r in rows_raw), default=0)
+    if num_cols == 0:
+        return []
+
+    parsed_rows: list[list[list[Span]]] = []
+    col_widths = [3] * num_cols
+    for ri, row in enumerate(rows_raw):
+        base_st = "table_hdr" if ri == 0 else "body"
+        parsed_r: list[list[Span]] = []
+        for ci in range(num_cols):
+            raw_cell = row[ci] if ci < len(row) else ""
+            sp = parse_inline_spans(raw_cell, base_st)
+            parsed_r.append(sp)
+            w = sum(_disp_width(t) for _, t in sp)
+            if w > col_widths[ci]:
+                col_widths[ci] = min(32, w)
+        parsed_rows.append(parsed_r)
+
+    # Fairly shrink widest columns if table exceeds available chat width
+    overhead = 1 + num_cols * 3  # │ + (" " + col + " │") * N
+    budget = max(num_cols * 3, width - overhead)
+    while sum(col_widths) > budget:
+        widest = max(range(num_cols), key=lambda idx: col_widths[idx])
+        if col_widths[widest] <= 3:
+            break
+        col_widths[widest] -= 1
+
+    def _border(left: str, mid: str, right: str) -> RichLine:
+        seg = left + mid.join("─" * (cw + 2) for cw in col_widths) + right
+        return ("table_border", seg, [("table_border", seg)])
+
+    out: list[RichLine] = [_border("┌", "┬", "┐")]
+    for ri, parsed_r in enumerate(parsed_rows):
+        line_spans: list[Span] = [("table_border", "│")]
+        for ci in range(num_cols):
+            clipped, cw = _clip_spans_to_width(parsed_r[ci], col_widths[ci])
+            pad_rem = max(0, col_widths[ci] - cw)
+            _push_span(line_spans, "body", " ")
+            for st, tx in clipped:
+                _push_span(line_spans, st, tx)
+            _push_span(line_spans, "body", " " * (pad_rem + 1))
+            _push_span(line_spans, "table_border", "│")
+        plain = "".join(t for _, t in line_spans)
+        out.append(("table_row", plain, line_spans))
+        if ri == 0 and len(parsed_rows) > 1:
+            out.append(_border("├", "┼", "┤"))
+    out.append(_border("└", "┴", "┘"))
+    return out
+
+
+def _emit_rich(tag: str, span_rows: list[list[Span]]) -> list[RichLine]:
+    return [(tag, "".join(t for _, t in row), row) for row in span_rows]
+
+
+def _render_quote_lines(q_lines: list[str], width: int) -> list[RichLine]:
+    """Render blockquotes with thick Silex `▎ ` accent bars and GitHub alert callouts."""
+    if not q_lines:
+        return []
+    out: list[RichLine] = []
+    bar_style = "quote_bar"
+    body_style = "quote_body"
+    start_idx = 0
+
+    m = _ALERT_RE.match(q_lines[0].strip())
+    if m:
+        key = m.group(1).upper()
+        _, badge_txt, color_key = _ALERT_META.get(key, ("alert_note", f"ℹ {key}", "accent"))
+        bar_style = color_key
+        out.append((bar_style, f"▎ {badge_txt}", [(bar_style, f"▎ {badge_txt}")]))
+        rem = m.group(2).strip()
+        if rem:
+            q_lines = [rem] + q_lines[1:]
+        else:
+            start_idx = 1
+
+    for ql in q_lines[start_idx:]:
+        sp = parse_inline_spans(ql, body_style)
+        wrapped = wrap_spans(sp, width, first_prefix=[(bar_style, "▎ ")], cont_prefix=[(bar_style, "▎ ")])
+        out.extend(_emit_rich("quote", wrapped))
+    return out
+
+
+_FENCE_RE = re.compile(r"^\s*(?:```|~~~)\s*([a-zA-Z0-9_+-]*)\s*$")
+
+
+def _extract_images_on_line(raw: str) -> list[tuple[str, str]]:
+    """Extract `(alt, url)` pairs from Markdown image embeds `![alt](url)`."""
+    return [(m.group(1).strip(), m.group(2).strip()) for m in _MD_IMG_RE.finditer(raw or "")]
+
+
+def _render_prose_lines(
+    raw_lines: list[str],
+    width: int,
+    *,
+    image_renderer: ImageRenderer | None = None,
+) -> list[RichLine]:
+    """Render raw prose lines (detecting tables, headings, hr, quotes, checklists, and lists)."""
+    out: list[RichLine] = []
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        raw = raw_lines[i]
+        trimmed = raw.strip()
+        if not trimmed:
+            i += 1
+            continue
+
+        # Markdown pipe table
+        if _is_table_row(trimmed) and i + 1 < n and _is_table_sep(raw_lines[i + 1].strip()):
+            tbl_rows = [_split_table_cells(trimmed)]
+            j = i + 2
+            while j < n and _is_table_row(raw_lines[j].strip()):
+                tbl_rows.append(_split_table_cells(raw_lines[j].strip()))
+                j += 1
+            out.extend(_render_table(tbl_rows, width))
+            i = j
+            continue
+
+        # Horizontal rule
+        if _HR_RE.match(raw):
+            rule = "─" * min(width, 48)
+            out.append(("muted", rule, [("muted", rule)]))
+            i += 1
+            continue
+
+        # Headings
+        hm = _HEADING_RE.match(trimmed)
+        if hm:
+            lvl = len(hm.group(1))
+            htext = hm.group(2).strip()
+            h_style = "heading_h1" if lvl == 1 else ("heading_h2" if lvl == 2 else "heading_h3")
+            sp = parse_inline_spans(htext, h_style)
+            pfx: list[Span] = [] if lvl == 1 else [("muted", "#" * min(3, lvl) + " ")]
+            wrapped = wrap_spans(sp, width, first_prefix=pfx, cont_prefix=[("body", " " * sum(_disp_width(t) for _, t in pfx))])
+            out.extend(_emit_rich("heading", wrapped))
+            if lvl == 1:
+                u_len = min(width, max(8, _disp_width("".join(t for _, t in sp))))
+                rule = "━" * u_len
+                out.append(("heading", rule, [("heading_h1", rule)]))
+            i += 1
+            continue
+
+        # Blockquote / GitHub Alert
+        if _QUOTE_RE.match(trimmed):
+            qlines: list[str] = []
+            while i < n and _QUOTE_RE.match(raw_lines[i].strip()):
+                qm = _QUOTE_RE.match(raw_lines[i].strip())
+                qlines.append(qm.group(1) if qm else "")
+                i += 1
+            out.extend(_render_quote_lines(qlines, width))
+            continue
+
+        # Task checklist item: - [x] / - [ ]
+        tm = _TASK_RE.match(raw)
+        if tm:
+            indent_n = min(10, len(tm.group(1).replace("\t", "  ")))
+            done = tm.group(2).lower() == "x"
+            body_txt = tm.group(3)
+            pad = " " * indent_n
+            first_p: list[Span] = [("body", pad), ("task_done" if done else "task_todo", "☑ " if done else "☐ ")]
+            cont_p: list[Span] = [("body", " " * (indent_n + 2))]
+            sp = parse_inline_spans(body_txt, "strike" if done else "body")
+            out.extend(_emit_rich("body", wrap_spans(sp, width, first_prefix=first_p, cont_prefix=cont_p)))
+            i += 1
+            continue
+
+        # Unordered list item
+        um = _UL_RE.match(raw)
+        if um:
+            indent_n = min(10, len(um.group(1).replace("\t", "  ")))
+            body_txt = um.group(2)
+            bullet = "◦ " if indent_n >= 2 else "• "
+            pad = " " * indent_n
+            first_p = [("body", pad), ("bullet", bullet)]
+            cont_p = [("body", " " * (indent_n + 2))]
+            sp = parse_inline_spans(body_txt, "body")
+            out.extend(_emit_rich("body", wrap_spans(sp, width, first_prefix=first_p, cont_prefix=cont_p)))
+            i += 1
+            continue
+
+        # Ordered list item
+        om = _OL_RE.match(raw)
+        if om:
+            indent_n = min(10, len(om.group(1).replace("\t", "  ")))
+            num_s = f"{om.group(2)}. "
+            body_txt = om.group(3)
+            pad = " " * indent_n
+            first_p = [("body", pad), ("bullet", num_s)]
+            cont_p = [("body", " " * (indent_n + len(num_s)))]
+            sp = parse_inline_spans(body_txt, "body")
+            out.extend(_emit_rich("body", wrap_spans(sp, width, first_prefix=first_p, cont_prefix=cont_p)))
+            i += 1
+            continue
+
+        # Normal inline-formatted paragraph line
+        sp = parse_inline_spans(raw, "body")
+        out.extend(_emit_rich("body", wrap_spans(sp, width)))
+        if image_renderer is not None:
+            for alt, img_url in _extract_images_on_line(raw):
+                out.extend(image_renderer(img_url, alt, width))
+        i += 1
+
+    return out
+
+
+def _render_code_block(
+    code_text: str,
+    lang: str,
+    width: int,
+    *,
+    copy_targets: dict[str, tuple[str, str]] | None = None,
+    ckey: str = "",
+) -> list[RichLine]:
+    out: list[RichLine] = []
+    lang_lbl = (lang or "code").strip() or "code"
+    if copy_targets is not None and code_text.strip() and ckey:
+        copy_targets[ckey] = (f"代码块 ({lang_lbl})", code_text)
+        copy_lbl = " [复制代码]"
+        bar_tag = f"copy_code:{ckey}"
+    else:
+        copy_lbl = ""
+        bar_tag = "code_bar"
+    dash_n = max(2, min(32, width - _disp_width(lang_lbl) - _disp_width(copy_lbl) - 6))
+    top_spans: list[Span] = [("code_bar", "╭─ "), ("accent", lang_lbl), ("code_bar", " " + "─" * dash_n)]
+    if copy_lbl:
+        top_spans.append(("green", copy_lbl))
+    out.append((bar_tag, "".join(t for _, t in top_spans), top_spans))
+
+    for cl in code_text.splitlines()[:120]:
+        tok_spans = highlight_code_line(cl, lang_lbl)
+        wrapped = wrap_spans(tok_spans, width, first_prefix=[("code_bar", "│ ")], cont_prefix=[("code_bar", "│ ")])
+        out.extend(_emit_rich("code", wrapped))
+
+    bot_txt = "╰" + "─" * max(4, min(44, width - 2))
+    out.append(("code_bar", bot_txt, [("code_bar", bot_txt)]))
+    return out
+
+
+def render_markdown_document(
+    raw_text: str,
+    width: int,
+    *,
+    copy_targets: dict[str, tuple[str, str]] | None = None,
+    msg_prefix: str = "",
+    image_renderer: ImageRenderer | None = None,
+) -> list[RichLine]:
+    """Render raw Markdown (fences, tables, headings, alerts, lists, inline styles) into RichLines."""
+    lines = (raw_text or "").replace("\r\n", "\n").splitlines()
+    out: list[RichLine] = []
+    prose_buf: list[str] = []
+    in_fence = False
+    fence_lang = ""
+    fence_buf: list[str] = []
+    code_idx = 0
+
+    def _flush_prose() -> None:
+        if prose_buf:
+            out.extend(_render_prose_lines(prose_buf, width, image_renderer=image_renderer))
+            prose_buf.clear()
+
+    for ln in lines:
+        fm = _FENCE_RE.match(ln)
+        if fm:
+            if not in_fence:
+                _flush_prose()
+                in_fence = True
+                fence_lang = fm.group(1) or "code"
+                fence_buf = []
+            else:
+                code_idx += 1
+                ckey = f"{msg_prefix}:code:{code_idx}" if msg_prefix else ""
+                out.extend(
+                    _render_code_block(
+                        "\n".join(fence_buf),
+                        fence_lang,
+                        width,
+                        copy_targets=copy_targets,
+                        ckey=ckey,
+                    )
+                )
+                in_fence = False
+                fence_lang = ""
+                fence_buf = []
+            continue
+        if in_fence:
+            fence_buf.append(ln)
+        else:
+            prose_buf.append(ln)
+
+    if in_fence and fence_buf:
+        code_idx += 1
+        ckey = f"{msg_prefix}:code:{code_idx}" if msg_prefix else ""
+        out.extend(_render_code_block("\n".join(fence_buf), fence_lang, width, copy_targets=copy_targets, ckey=ckey))
+    else:
+        _flush_prose()
+    return out
+
+
+def render_blocks_rich(
+    blocks: list[dict[str, Any]],
+    fallback_text: str,
+    width: int,
+    *,
+    copy_targets: dict[str, tuple[str, str]] | None = None,
+    msg_prefix: str = "",
+    image_renderer: ImageRenderer | None = None,
+) -> list[RichLine]:
+    """Render structured Hub blocks (or raw Markdown fallback) into rich Silex-style terminal lines."""
+    if not blocks:
+        return render_markdown_document(
+            fallback_text,
+            width,
+            copy_targets=copy_targets,
+            msg_prefix=msg_prefix,
+            image_renderer=image_renderer,
+        )
+
+    out: list[RichLine] = []
+    code_idx = 0
+    for blk in blocks:
+        kind = str(blk.get("kind") or "paragraph")
+        text = str(blk.get("text") or "")
+        if kind == "heading":
+            lvl = max(1, min(6, int(blk.get("level") or 3)))
+            out.extend(_render_prose_lines([f"{'#' * lvl} {text}"], width))
+        elif kind == "hr":
+            rule = "─" * min(width, 48)
+            out.append(("muted", rule, [("muted", rule)]))
+        elif kind == "quote":
+            out.extend(_render_quote_lines(text.splitlines() or [""], width))
+        elif kind == "list":
+            ordered = bool(blk.get("ordered"))
+            for i, item in enumerate(blk.get("items") or [], start=1):
+                raw_item = str(item)
+                # Preserve task list markers (`[x] ...` / `[ ] ...`) stripped of `- ` by Hub parser
+                if not ordered and len(raw_item) >= 4 and raw_item[0] == "[" and raw_item[1] in (" ", "x", "X") and raw_item[2] == "]" and raw_item[3] == " ":
+                    done = raw_item[1].lower() == "x"
+                    first_p: list[Span] = [("task_done" if done else "task_todo", "☑ " if done else "☐ ")]
+                    cont_p: list[Span] = [("body", "  ")]
+                    sp = parse_inline_spans(raw_item[4:], "strike" if done else "body")
+                    out.extend(_emit_rich("body", wrap_spans(sp, width, first_prefix=first_p, cont_prefix=cont_p)))
+                else:
+                    bullet = f"{i}. " if ordered else "• "
+                    first_p = [("bullet", bullet)]
+                    cont_p = [("body", " " * len(bullet))]
+                    sp = parse_inline_spans(raw_item, "body")
+                    out.extend(_emit_rich("body", wrap_spans(sp, width, first_prefix=first_p, cont_prefix=cont_p)))
+        elif kind == "code":
+            code_idx += 1
+            lang = str(blk.get("lang") or "code")
+            ckey = f"{msg_prefix}:code:{code_idx}" if msg_prefix else ""
+            out.extend(_render_code_block(text, lang, width, copy_targets=copy_targets, ckey=ckey))
+        elif kind == "images":
+            imgs = blk.get("items") or []
+            if imgs:
+                if image_renderer is not None:
+                    for idx_i, u in enumerate(imgs, start=1):
+                        url_s = str(u or "").strip()
+                        if url_s:
+                            out.extend(image_renderer(url_s, f"附图 {idx_i}", width))
+                else:
+                    lbl = f"[附图 ×{len(imgs)} — 可在桌面端或移动端查看]"
+                    out.append(("accent", lbl, [("accent", lbl)]))
+        else:
+            # Paragraph blocks may contain Markdown pipe tables, alerts, or multi-line inline Markdown!
+            out.extend(_render_prose_lines(text.splitlines(), width, image_renderer=image_renderer))
+    return out

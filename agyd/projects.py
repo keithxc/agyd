@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import uuid
 from pathlib import Path
@@ -35,7 +36,39 @@ def read_desktop_permission_preset(config_path: Path | None = None) -> str:
     return "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
 
 PINNED_GROUP_ID = "__pinned__"
+AUTOMATIONS_GROUP_ID = "__automations__"
 OTHER_GROUP_ID = "__other__"
+
+_AUTO_NAME_RE = re.compile(r"^(?:daily|weekly|hourly|monthly|cron|sched|scheduled|auto|automation)[-_ ]", re.IGNORECASE)
+_AUTO_TITLE_RE = re.compile(
+    r"^(?:Run the (?:scheduled|daily|weekly|hourly)\b|Daily .+ (?:Cycle|Ops|Routine|Patrol|Radar)\b|\[(?:Automation|Scheduled|Cron)\])",
+    re.IGNORECASE,
+)
+
+
+def is_automation_project(proj: dict[str, Any] | None) -> bool:
+    if not isinstance(proj, dict):
+        return False
+    if proj.get("is_automation"):
+        return True
+    name = str(proj.get("name") or "").strip()
+    pid = str(proj.get("id") or "").strip()
+    return bool(_AUTO_NAME_RE.match(name) or _AUTO_NAME_RE.match(pid))
+
+
+def is_automation_conversation(conv: dict[str, Any], proj: dict[str, Any] | None = None) -> bool:
+    """Detect scheduled / background automation runs so they get their own sidebar folder."""
+    if conv.get("is_automation") or conv.get("automation_id") or conv.get("scheduled"):
+        return True
+    if is_automation_project(proj):
+        return True
+    ws = str(conv.get("workspace_label") or "").strip()
+    if ws and _AUTO_NAME_RE.match(ws):
+        return True
+    title = str(conv.get("title") or "").strip()
+    if title and _AUTO_TITLE_RE.match(title):
+        return True
+    return False
 
 
 def _extract_workspace(obj: dict[str, Any]) -> tuple[str, bool, str]:
@@ -250,6 +283,7 @@ def build_sidebar_rows(
 
     pinned_convs: list[dict[str, Any]] = []
     folder_convs: dict[str, list[dict[str, Any]]] = {}
+    auto_convs: list[dict[str, Any]] = []
     other_convs: list[dict[str, Any]] = []
 
     for c in conversations:
@@ -260,7 +294,9 @@ def build_sidebar_rows(
             continue
         pid = str(c.get("project_id") or "")
         pinfo = proj_by_id.get(pid)
-        if pinfo and not pinfo.get("is_system"):
+        if is_automation_conversation(c, pinfo):
+            auto_convs.append(c)
+        elif pinfo and not pinfo.get("is_system"):
             folder_convs.setdefault(pid, []).append(c)
         else:
             other_convs.append(c)
@@ -344,7 +380,35 @@ def build_sidebar_rows(
             for c in clist:
                 rows.append({"kind": "conv", "group_id": pid, "project_id": pid, "conv": c})
 
-    # 3) Other / System / Automations (Outside of Project, CLI Project, daily-* automations)
+    # 3) Automations (dedicated folder for scheduled / daily-* / cron runs)
+    if auto_convs:
+        auto_convs.sort(key=lambda c: _conv_sort_key(c, done_set), reverse=True)
+        has_active_auto = any(str(c.get("id") or "") == active_conv_id for c in auto_convs)
+        collapsed = (AUTOMATIONS_GROUP_ID in collapsed_groups) and not q and not has_active_auto
+        rows.append(
+            {
+                "kind": "group",
+                "group_id": AUTOMATIONS_GROUP_ID,
+                "project_id": "",
+                "label": "自动化",
+                "icon": "⚙",
+                "count": len(auto_convs),
+                "collapsed": collapsed,
+                "is_git": False,
+                "workspace_path": "",
+                "can_new": False,
+                "pending_count": sum(int(c.get("pending_approval_count") or 0) for c in auto_convs),
+                "running_count": sum(1 for c in auto_convs if c.get("is_running")),
+                "done_count": sum(1 for c in auto_convs if str(c.get("id") or "") in done_set),
+            }
+        )
+        if not collapsed:
+            for c in auto_convs:
+                rows.append(
+                    {"kind": "conv", "group_id": AUTOMATIONS_GROUP_ID, "project_id": str(c.get("project_id") or ""), "conv": c}
+                )
+
+    # 4) Other (Outside of Project, CLI Project, ungrouped ad-hoc chats)
     if other_convs:
         other_convs.sort(key=lambda c: _conv_sort_key(c, done_set), reverse=True)
         has_active = any(str(c.get("id") or "") == active_conv_id for c in other_convs)
@@ -354,7 +418,7 @@ def build_sidebar_rows(
                 "kind": "group",
                 "group_id": OTHER_GROUP_ID,
                 "project_id": "outside-of-project",
-                "label": "其他 / 自动化",
+                "label": "其他",
                 "icon": "◌",
                 "count": len(other_convs),
                 "collapsed": collapsed,

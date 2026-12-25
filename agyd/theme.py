@@ -164,6 +164,13 @@ P_BTN_DENY = 21
 P_BTN_WARN = 22
 P_CODE = 23
 P_FOLDER = 24
+P_INLINE_CODE = 25
+P_HIGHLIGHT = 26
+
+_PIXEL_PAIR_BASE = 32
+_PIXEL_PAIRS: dict[tuple[int, int], int] = {}
+_PIXEL_PAIR_ORDER: list[tuple[int, int]] = []
+_PIXEL_NEXT_ID = _PIXEL_PAIR_BASE
 
 
 def normalize_theme_name(raw: str) -> str:
@@ -192,12 +199,124 @@ def detect_neovim_theme() -> str:
     return "tokyonight-night"
 
 
+def _reset_pixel_pairs() -> None:
+    global _PIXEL_NEXT_ID
+    _PIXEL_PAIRS.clear()
+    _PIXEL_PAIR_ORDER.clear()
+    _PIXEL_NEXT_ID = _PIXEL_PAIR_BASE
+
+
+def get_pixel_pair(fg256: int, bg256: int) -> int:
+    """Allocate or reuse a curses color pair for an xterm-256 `(fg, bg)` pixel cell."""
+    if getattr(curses, "COLORS", 8) < 256:
+        return P_NORMAL
+    key = (fg256, bg256)
+    existing = _PIXEL_PAIRS.get(key)
+    if existing is not None:
+        return existing
+    max_pairs = min(getattr(curses, "COLOR_PAIRS", 64) - 1, 2048)
+    if max_pairs < _PIXEL_PAIR_BASE:
+        return P_NORMAL
+    global _PIXEL_NEXT_ID
+    if _PIXEL_NEXT_ID <= max_pairs:
+        pid = _PIXEL_NEXT_ID
+        _PIXEL_NEXT_ID += 1
+    else:
+        # Evict oldest slot once >2000 unique pairs have been used
+        oldest = _PIXEL_PAIR_ORDER.pop(0)
+        pid = _PIXEL_PAIRS.pop(oldest)
+    try:
+        curses.init_pair(pid, fg256, bg256)
+        _PIXEL_PAIRS[key] = pid
+        _PIXEL_PAIR_ORDER.append(key)
+        return pid
+    except curses.error:
+        return P_NORMAL
+
+
+def resolve_span_attr(style: str) -> int:
+    """Map a Markdown span or `px:<fg>:<bg>` style key into a curses attribute int."""
+    if style.startswith("px:"):
+        parts = style.split(":")
+        if len(parts) == 3:
+            try:
+                pid = get_pixel_pair(int(parts[1]), int(parts[2]))
+                return curses.color_pair(pid)
+            except ValueError:
+                return curses.color_pair(P_NORMAL)
+    italic_bit = getattr(curses, "A_ITALIC", 0)
+    if style == "bold":
+        return curses.color_pair(P_NORMAL) | curses.A_BOLD
+    if style == "italic":
+        return curses.color_pair(P_NORMAL) | italic_bit
+    if style == "ic":
+        return curses.color_pair(P_INLINE_CODE)
+    if style == "file":
+        return curses.color_pair(P_CYAN) | curses.A_BOLD
+    if style == "link":
+        return curses.color_pair(P_ACCENT) | curses.A_UNDERLINE
+    if style == "strike":
+        return curses.color_pair(P_MUTED) | curses.A_DIM
+    if style == "highlight":
+        return curses.color_pair(P_HIGHLIGHT) | curses.A_BOLD
+    if style == "heading_h1":
+        return curses.color_pair(P_CYAN) | curses.A_BOLD
+    if style == "heading_h2":
+        return curses.color_pair(P_ACCENT) | curses.A_BOLD
+    if style == "heading_h3":
+        return curses.color_pair(P_PURPLE) | curses.A_BOLD
+    if style == "quote_bar":
+        return curses.color_pair(P_ACCENT) | curses.A_BOLD
+    if style == "quote_body":
+        return curses.color_pair(P_MUTED) | italic_bit
+    if style == "quote_bold":
+        return curses.color_pair(P_NORMAL) | curses.A_BOLD | italic_bit
+    if style == "bullet":
+        return curses.color_pair(P_ACCENT) | curses.A_BOLD
+    if style == "task_done":
+        return curses.color_pair(P_GREEN) | curses.A_BOLD
+    if style == "task_todo":
+        return curses.color_pair(P_CYAN) | curses.A_BOLD
+    if style == "table_border":
+        return curses.color_pair(P_BORDER_FOCUS)
+    if style == "table_hdr":
+        return curses.color_pair(P_CYAN) | curses.A_BOLD
+    if style == "code":
+        return curses.color_pair(P_CODE)
+    if style == "code_kw":
+        return curses.color_pair(P_PURPLE) | curses.A_BOLD
+    if style == "code_str":
+        return curses.color_pair(P_GREEN)
+    if style == "code_num":
+        return curses.color_pair(P_AMBER)
+    if style == "code_comment":
+        return curses.color_pair(P_MUTED) | italic_bit
+    if style == "code_bar":
+        return curses.color_pair(P_BORDER_FOCUS)
+    if style == "accent":
+        return curses.color_pair(P_CYAN) | curses.A_BOLD
+    if style == "green":
+        return curses.color_pair(P_GREEN) | curses.A_BOLD
+    if style == "purple":
+        return curses.color_pair(P_PURPLE) | curses.A_BOLD
+    if style == "amber":
+        return curses.color_pair(P_AMBER) | curses.A_BOLD
+    if style == "red":
+        return curses.color_pair(P_RED) | curses.A_BOLD
+    if style == "muted":
+        return curses.color_pair(P_MUTED)
+    if style == "user_body":
+        return curses.color_pair(P_NORMAL) | curses.A_BOLD
+    return curses.color_pair(P_NORMAL)
+
+
 def apply_theme(theme_name: str = "") -> ThemePalette:
     """Initialize curses color pairs for the active Neovim palette (256-color with 8-color fallback)."""
     resolved = normalize_theme_name(theme_name or detect_neovim_theme())
     pal = THEMES[resolved]
     curses.start_color()
     curses.use_default_colors()
+    _reset_pixel_pairs()
 
     if getattr(curses, "COLORS", 8) >= 256:
         curses.init_pair(P_NORMAL, -1, -1)
@@ -224,6 +343,8 @@ def apply_theme(theme_name: str = "") -> ThemePalette:
         curses.init_pair(P_BTN_WARN, pal.dark_fg, pal.amber)
         curses.init_pair(P_CODE, pal.amber, -1)
         curses.init_pair(P_FOLDER, pal.purple, -1)
+        curses.init_pair(P_INLINE_CODE, pal.cyan, pal.sel_bg)
+        curses.init_pair(P_HIGHLIGHT, pal.dark_fg, pal.amber)
     else:
         curses.init_pair(P_NORMAL, -1, -1)
         curses.init_pair(P_MUTED, curses.COLOR_WHITE, -1)
@@ -249,5 +370,7 @@ def apply_theme(theme_name: str = "") -> ThemePalette:
         curses.init_pair(P_BTN_WARN, curses.COLOR_BLACK, curses.COLOR_YELLOW)
         curses.init_pair(P_CODE, curses.COLOR_YELLOW, -1)
         curses.init_pair(P_FOLDER, curses.COLOR_MAGENTA, -1)
+        curses.init_pair(P_INLINE_CODE, curses.COLOR_CYAN, curses.COLOR_BLACK)
+        curses.init_pair(P_HIGHLIGHT, curses.COLOR_BLACK, curses.COLOR_YELLOW)
 
     return pal
