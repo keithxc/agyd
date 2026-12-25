@@ -1,4 +1,4 @@
-"""Neovim-inspired 256-color theme engine for agyd (TokyoNight Night default + Keith's dotfiles presets)."""
+"""Neovim-inspired 256-color theme engine for agyd (TokyoNight Night default + 5 Neovim presets)."""
 
 from __future__ import annotations
 
@@ -180,7 +180,7 @@ def normalize_theme_name(raw: str) -> str:
 
 
 def detect_neovim_theme() -> str:
-    """Read Keith's persisted Neovim colorscheme (~/.local/state/nvim/colorscheme) if present."""
+    """Read persisted Neovim colorscheme (~/.local/state/nvim/colorscheme) if present."""
     state_file = Path.home() / ".local" / "state" / "nvim" / "colorscheme"
     try:
         if state_file.is_file():

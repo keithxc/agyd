@@ -104,7 +104,7 @@ def merge_projects(
     hub_projects: list[dict[str, Any]],
     local_projects: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Merge Hub-provided project list with richer local manifest metadata when running on mm4."""
+    """Merge Hub-provided project list with richer local manifest metadata on the Desktop host."""
     by_id: dict[str, dict[str, Any]] = {}
     for lp in local_projects or []:
         pid = str(lp.get("id") or "").strip()

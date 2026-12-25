@@ -1,4 +1,4 @@
-"""Full-screen Neovim-styled Curses TUI synced in real time with mm4 Antigravity Desktop & Larum."""
+"""Full-screen Neovim-styled Curses TUI synced in real time with Antigravity Desktop."""
 
 from __future__ import annotations
 

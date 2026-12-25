@@ -144,7 +144,7 @@ def _render_blocks(
         elif kind == "images":
             imgs = blk.get("items") or []
             if imgs:
-                lines.append(("accent", f"[附图 ×{len(imgs)} — 可在手机 Larum 或桌面查看]"))
+                lines.append(("accent", f"[附图 ×{len(imgs)} — 可在桌面端或移动端查看]"))
         else:
             for wl in wrap_cjk(text, width):
                 lines.append(("body", wl))

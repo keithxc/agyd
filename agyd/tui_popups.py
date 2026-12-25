@@ -531,7 +531,7 @@ def run_approval_modal(
     while True:
         if app is not None:
             app._drain_events()
-            # Auto-close cleanly if resolved externally (e.g. Desktop or Larum iOS).
+            # Auto-close cleanly if resolved externally (e.g. Desktop or companion client).
             live = next((a for a in app.pending_approvals if a.get("id") == apr_id), None)
             if live is None and apr_id:
                 app._set_toast("该审批已在桌面或手机端处理", 2.5)

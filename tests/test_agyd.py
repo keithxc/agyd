@@ -28,8 +28,8 @@ def test_config_persistence_and_precedence(tmp_path: Path, monkeypatch: Any) -> 
     monkeypatch.delenv("AGYD_API_TOKEN", raising=False)
     monkeypatch.delenv("LARUM_API_TOKEN", raising=False)
 
-    saved = save_config(hub_url="http://100.64.0.9:8780", api_token="demo-token-123", default_model="gemini-4-neon-high", config_path=cfg_file)
-    assert saved.base_url == "http://100.64.0.9:8780"
+    saved = save_config(hub_url="http://192.0.2.10:8780", api_token="demo-token-123", default_model="gemini-4-neon-high", config_path=cfg_file)
+    assert saved.base_url == "http://192.0.2.10:8780"
     assert saved.api_token == "demo-token-123"
     assert saved.default_model == "gemini-4-neon-high"
     assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
@@ -249,7 +249,7 @@ def test_project_grouping_folder_creation_and_themes(tmp_path: Path) -> None:
     from agyd.projects import OTHER_GROUP_ID, PINNED_GROUP_ID, build_sidebar_rows, create_local_project, scan_local_projects
     from agyd.theme import THEMES, normalize_theme_name
 
-    # Theme normalization matches Keith's Neovim colorschemes
+    # Theme normalization matches standard Neovim colorschemes
     assert normalize_theme_name("tokyonight-storm") == "tokyonight-night"
     assert normalize_theme_name("catppuccin-mocha") == "catppuccin"
     assert normalize_theme_name("kanagawa-wave") == "kanagawa"

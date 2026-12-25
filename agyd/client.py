@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP+JSON and W3C SSE streaming client for mm4 Larum Hub AGY APIs."""
+"""Zero-dependency HTTP+JSON and W3C SSE streaming client for AGY Desktop Hub APIs."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from .projects import create_local_project
 
 
 class AgydAPIError(RuntimeError):
-    """Raised when mm4 Larum Hub returns an HTTP or connectivity error."""
+    """Raised when the AGY Desktop Hub returns an HTTP or connectivity error."""
 
     def __init__(self, message: str, status_code: int = 0) -> None:
         super().__init__(message)
@@ -25,7 +25,7 @@ class AgydAPIError(RuntimeError):
 
 
 class AgydClient:
-    """Thread-safe REST + SSE client against mm4 Larum Hub (`/api/v1/agy/...`)."""
+    """Thread-safe REST + SSE client against an AGY Desktop Hub (`/api/v1/agy/...`)."""
 
     def __init__(self, config: AgydConfig) -> None:
         self.config = config
@@ -81,7 +81,7 @@ class AgydClient:
                 detail = f"HTTP {exc.code}"
             raise AgydAPIError(f"HTTP {exc.code}: {detail}", status_code=exc.code) from exc
         except Exception as exc:
-            raise AgydAPIError(f"无法连接 mm4 Hub ({self.config.base_url}): {exc}") from exc
+            raise AgydAPIError(f"无法连接 AGY Hub ({self.config.base_url}): {exc}") from exc
 
     def status(self) -> dict[str, Any]:
         return self._request_json("GET", "api/v1/agy/status", timeout=5.0)

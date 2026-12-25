@@ -1,56 +1,127 @@
 # agyd
 
-Zero-dependency terminal TUI & CLI controller for **mm4 Antigravity Desktop**, 100% synced in real time with **Antigravity Desktop App** and **Larum iOS**.
+[![License: MIT](https://img.shields.io/badge/License-MIT-7aa2f7.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-9ece6a.svg)](pyproject.toml)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20(stdlib)-bb9af7.svg)](pyproject.toml)
+[![Website](https://img.shields.io/badge/Pages-keithxc.github.io%2Fagyd-7dcfff.svg)](https://keithxc.github.io/agyd/)
 
-All conversations, transcripts, Git diffs, artifacts, and `PreToolUse` approvals live strictly on `mm4` (via Larum Hub `/api/v1/agy/...` -> Desktop Sidecar) — zero duplicate stores or separate CLI history.
+**Zero-dependency, Neovim-styled terminal TUI & CLI controller for Antigravity Desktop.**
+
+Connect directly to your live Antigravity Desktop workspace from any terminal or SSH session — with full **SGR 1006 mouse + keyboard dual control**, **Desktop folder project grouping**, **multi-line input & mid-run send-now queue**, **expandable TODO & thinking accordions**, **Turbo/Review permission control**, and **SSH-friendly OSC 52 clipboard copy**.
+
+> **[Product Page & Interactive TUI Tour →](https://keithxc.github.io/agyd/)**
+
+---
+
+## Why agyd?
+
+- **One Source of Truth**: Connects directly to your local or remote AGY Desktop Hub (`/api/v1/agy/...` over HTTP+JSON & W3C SSE). Zero duplicate SQLite databases or split CLI history — every message, artifact, Git diff, and approval stays 100% in sync with Antigravity Desktop.
+- **Zero External Dependencies**: Built purely on Python 3.10+ stdlib (`curses`, `urllib`, `http.client`, `json`, `threading`). Instant startup, works out of the box on macOS and Linux over SSH or tmux.
+- **Neovim-First Craft**: Rounded box-drawing panes, Lualine-inspired status bar, and 6 built-in 256-color palettes (`TokyoNight Night`, `Catppuccin Mocha`, `Kanagawa Wave`, `Gruvbox Dark`, `Rosé Pine`, `Everforest Dark`) — auto-detecting `~/.local/state/nvim/colorscheme`.
+- **Full Mouse + Keyboard Parity**: Wide-terminal **SGR 1006** extended mouse (> 95 columns), anchored top-bar dropdown popovers, clickable sidebar folder tree, clickable approval & send-now buttons, and full Vim-friendly keyboard navigation.
+- **SSH-Friendly Copy & Selection**: Click `[复制]` / `[复制代码]` on any message or code fence to copy clean unwrapped text straight to your local clipboard over SSH via **OSC 52** (plus `pbcopy` / `wl-copy` / `xclip` locally), or press `F3` for Select Mode.
+
+---
 
 ## Quick Start
 
+### Install
+
 ```bash
-# 1. On mm4 directly (connects to local http://127.0.0.1:8780 automatically, zero config)
+git clone https://github.com/keithxc/agyd.git
+cd agyd
+
+# Option A: symlink the zero-dep launcher
+ln -sf "$PWD/bin/agyd" ~/.local/bin/agyd
+
+# Option B: editable install
+pip install -e .
+```
+
+### Run (SSH-First Recommended)
+
+Run `agyd` directly on the machine hosting Antigravity Desktop so it connects to `http://127.0.0.1:8780` with zero remote configuration:
+
+```bash
+# Directly on the desktop host (auto-connects to localhost:8780)
 agyd
 
-# 2. From wsl / mm1 / pk4 (recommended: run on mm4 over SSH — no hardcoded IP or remote config)
-ssh -t mm4 agyd
-# or: ssh mm4 -> agyd
+# From any laptop, Linux workstation, or WSL over SSH
+ssh -t <desktop-host> agyd
+```
 
-# 3. Optional: direct remote Hub mode over Tailscale (persists to ~/.config/agyd/config.json, 0600)
-agyd config --set-url http://<mm4-tailscale-ip>:8780 --set-token <your-larum-token>
+### Optional Remote Hub Mode
+
+If you want to run `agyd` on a separate client machine over a private tailnet / LAN:
+
+```bash
+agyd config --set-url http://<hub-host>:8780 --set-token <your-api-token>
 agyd doctor
 agyd
 ```
 
-## Commands
+Configuration and remembered UI preferences (last model, theme, sidebar/thought/TODO states, collapsed project folders, approval mode) persist to `~/.config/agyd/config.json` with `0600` permissions.
 
-- `agyd` — Launch full-screen Neovim-styled split-pane Curses TUI (Desktop Folder Tree + Chat + Live Tools/Steps + Approval Card + Running Queue + Modals)
-- `agyd ls [--archived]` — List `mm4` Desktop AGY conversations
-- `agyd add-project <folder> [-n name] [--mkdir]` — Register a folder (or create a new one) as an Antigravity Desktop Project
-- `agyd chat [index_or_id]` — Scrollback-friendly inline REPL (defaults to latest conversation)
-- `agyd new [-p project] [-m model] "<prompt>"` — Create a new Desktop AGY conversation on `mm4`
-- `agyd diff [index_or_id]` — Colorized Git diff from the conversation's `mm4` workspace
-- `agyd doctor` — Verify `mm4` Hub, Desktop Sidecar, and Hooks health
-- `agyd config --set-url ... --set-token ... --set-theme ...` — Manage host-local connection & theme config
+---
 
-## TUI Shortcuts, Mouse & Slash Commands
+## CLI Commands
 
-- **Full Dual Keyboard + Mouse**: every panel, top bar pill, Lualine badge, sidebar row, approval card, queue strip, and modal dialog (including `[✓ 确认]` / `[✕ 取消]` / `[✕]` corner close) works with both mouse click/wheel and keyboard shortcuts
-- **Copy & Text Selection (SSH-friendly)**:
-  - Click `[复制]` on any message header or `[复制代码]` on any code block (or top bar `[复制▾]` / `/copy`) to copy clean, unwrapped text straight to your local clipboard over SSH via **OSC 52** (+ local `pbcopy`)
-  - Press **`F3`** (or `/select`) to enter **Select Mode** (releases mouse capture & hides sidebar so normal mouse drag selects clean chat text; press `F3` or `Esc` to resume)
-  - In normal mode, holding **`Shift` + mouse drag** also selects natively in Windows Terminal / iTerm2 / macOS Terminal
-- **Turbo Default & Permission Mode (`Ctrl-K` / `/turbo` / click `[⚡Turbo]`)**: defaults to pass-through (honoring your Desktop `Turbo` / `Auto` / `Review` preset with zero extra terminal popups); toggle `[🛡需审批]` anytime to intercept sensitive tools in `agyd`
-- **Multi-line input**: `Ctrl-J`, `Shift+Enter`, `Alt+Enter`, trailing `\` + `Enter`, or multi-line bracketed paste insert newlines cleanly; `↑`/`↓` navigate lines or recall sent history
-- **Mid-run Queue & Send Now**: while AGY is running, `Enter` queues the follow-up message; click `[⚡ 立即发送]` or press `Ctrl-G` / `Ctrl+Enter` / `/sendnow` to inject immediately into the running turn
-- **Approvals**: click `[✓ 允许]` / `[✓ 同类放行]` / `[✕ 拒绝]` directly on the card, press `Ctrl-Y` / `F2` for detail modal, or enter `y`/`a`/`n` while approval is pending
-- `F1` / `/` (or click Lualine mode pill / `[⌘]`): open interactive Command Palette
-- `Ctrl-T` / `/todo` (or click the top TODO bar): expand/collapse the multi-item TODO checklist card
-- `Ctrl-R` / `/thought` (or click any `▸ 💭 思考过程` line in chat): expand/collapse thinking process & tool-call details
-- `Ctrl-P` / `/add-project`: browse or create a folder and add it as an Antigravity Project
-- `Ctrl-N` / `/new`: create a new Desktop AGY conversation in any project
-- `Ctrl-A` / `/artifacts`: browse & preview Markdown plans/artifacts + one-key/click `Proceed` approval
-- `Ctrl-D` / `/diff` (or click Lualine Git branch pill): open colorized Git diff viewer
-- `Ctrl-O` / `/model` (or click `[Model]` pill): pick reasoning model
-- `/theme` (or click `[主题]` / Lualine theme pill): switch Neovim colorscheme (`tokyonight-night`, `catppuccin`, `kanagawa`, `gruvbox`, `rose-pine`, `everforest`; auto-reads `~/.local/state/nvim/colorscheme`)
-- `Tab` / `Ctrl-B`: switch focus or toggle left sidebar (`j`/`k`/`h`/`l`/`n`/`a`/`p`/`x`/`A`/`/` in sidebar)
-- `PgUp` / `PgDn` / `Alt+↑` / `Alt+↓` / mouse wheel / `/more`: scroll & load older history messages
-- `Ctrl-Q` / `Ctrl-C` / `/q`: quit
+| Command | Description |
+| :--- | :--- |
+| `agyd` | Launch full-screen Neovim-styled split-pane Curses TUI (falls back to inline REPL when non-TTY or `--plain`) |
+| `agyd ls [--archived]` | List Antigravity Desktop conversations with status, workspace, and approval indicators |
+| `agyd add-project <folder> [-n name] [--mkdir]` | Register an existing or new folder as an Antigravity Desktop Project |
+| `agyd chat [index_or_id] [-m model] [--tui]` | Open scrollback-friendly inline REPL (or attach TUI) for a conversation |
+| `agyd new [-p project] [-m model] "<prompt>"` | Create a new Desktop conversation in a project and stream output |
+| `agyd diff [index_or_id] [--scope working\|last_commit]` | Display colorized Git diff from the conversation's workspace |
+| `agyd doctor` | Verify Hub, Desktop Sidecar, Hooks, and LS environment connectivity |
+| `agyd config [--set-url ...] [--set-token ...] [--set-model ...] [--set-theme ...]` | Inspect or update host-local configuration |
+
+---
+
+## TUI Keyboard, Mouse & Slash Commands
+
+| Feature | Keyboard / Slash | Mouse |
+| :--- | :--- | :--- |
+| **Top Bar Popovers** | `Ctrl-K` (Permission), `Ctrl-O` (Model), `/view`, `/copy`, `F1` (Menu) | Click `[⚡Turbo▾]`, `[模型▾]`, `[视图▾]`, `[复制▾]`, `[菜单▾]` |
+| **Folder Project Tree** | `Tab` / `Ctrl-B` sidebar, `j`/`k` move, `h`/`l` collapse, `Ctrl-P` add folder | Click folder to fold/expand, click conversation to switch, wheel scroll |
+| **Multi-line Input** | `Ctrl-J`, `Shift+Enter`, `Alt+Enter`, trailing `\` + `Enter`, bracketed paste | Click composer to focus; `↑`/`↓` navigates lines or recalls sent history |
+| **Mid-run Queue & Send Now** | `Enter` queues while running; `Ctrl-G` / `Ctrl+Enter` / `/sendnow` injects immediately | Click `[⚡ 立即发送]` or `[✕ 清空]` on the live queue bar |
+| **TODO & Thinking Process** | `Ctrl-T` / `/todo` expands TODO card; `Ctrl-R` / `/thought` toggles thinking & tools | Click top TODO strip or any `▸ 💭 思考过程` accordion header |
+| **Approvals & Turbo Mode** | `Ctrl-K` / `/turbo` toggles pass-through vs intercept; `y`/`a`/`n` or `Ctrl-Y` / `F2` | Click `[✓ 允许]` / `[✓ 同类放行]` / `[✕ 拒绝]` directly on card |
+| **SSH Clipboard Copy** | `/copy` opens copy picker; `F3` / `/select` enters Select Mode (`Esc` exits) | Click `[复制]` on any message, `[复制代码]` on code blocks, or `Shift+Drag` |
+| **Artifacts & Git Diff** | `Ctrl-A` / `/artifacts` (with `Proceed` button), `Ctrl-D` / `/diff` | Click Lualine Git branch pill or open via `[菜单▾]` |
+| **Themes & Quit** | `/theme` (6 Neovim presets), `Ctrl-Q` / `Ctrl-C` / `/q` | Click Lualine theme badge |
+
+---
+
+## Architecture & Bridge API Contract
+
+`agyd` is a pure client that speaks a clean HTTP+JSON & W3C SSE protocol (`/api/v1/agy/...`) to any compatible Antigravity Desktop Hub:
+
+- `GET /api/v1/agy/status` — Bridge & Desktop Sidecar health
+- `GET /api/v1/agy/conversations` — Conversation list, project folders, and model metadata
+- `POST /api/v1/agy/conversations/new` — Start a new conversation in a workspace project
+- `GET /api/v1/agy/conversations/{id}` — Full transcript, TODO items, artifacts, and pending approvals
+- `GET /api/v1/agy/conversations/{id}/events` — Real-time W3C SSE stream (`state`, `delta`, `approval`) with optional `approval_intercept=0|1`
+- `POST /api/v1/agy/conversations/{id}/send` — Send, queue, or inject a prompt into a running turn
+- `POST /api/v1/agy/conversations/{id}/approvals/{apr_id}` — Allow, always-allow tool, or deny a pending `PreToolUse` approval
+- `GET /api/v1/agy/conversations/{id}/diff` & `/artifact` — Workspace Git diffs and Markdown artifacts
+- `POST /api/v1/agy/projects` — Register a local directory as an Antigravity project
+
+Environment variables: `AGYD_HUB_URL`, `AGYD_API_TOKEN`, `AGYD_NODE_ID`, `AGYD_THEME`, `AGYD_APPROVAL_INTERCEPT`, `AGYD_CONFIG` (with backward-compatible `LARUM_HUB_URL` / `LARUM_API_TOKEN` fallbacks).
+
+---
+
+## Development & Testing
+
+```bash
+python3 -m py_compile agyd/*.py tests/test_agyd.py
+pytest -v tests/test_agyd.py
+```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE). Built by [KeithMo](https://keithxc.github.io/).

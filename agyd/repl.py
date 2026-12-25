@@ -49,7 +49,7 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
         print(f"无法打开对话 {conv_id}: {exc}", file=sys.stderr)
         return 1
 
-    print(f"\033[1m══ {detail.get('title') or conv_id} ({detail.get('workspace_label') or 'mm4 Desktop'}) ══\033[0m")
+    print(f"\033[1m══ {detail.get('title') or conv_id} ({detail.get('workspace_label') or 'AGY Desktop'}) ══\033[0m")
     for m in (detail.get("messages") or [])[-8:]:
         _print_message(m)
 

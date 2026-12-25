@@ -5,9 +5,31 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agyd"
 version = "0.2.0"
-description = "Zero-dependency terminal TUI & CLI controller for mm4 Antigravity Desktop synced with Larum"
+description = "Zero-dependency Neovim-styled terminal TUI & CLI controller for Antigravity Desktop"
 requires-python = ">=3.10"
 readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "KeithMo", email = "75361919+keithxc@users.noreply.github.com" }]
+keywords = ["tui", "curses", "neovim", "antigravity", "terminal", "ssh", "cli"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console :: Curses",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Terminals",
+]
+
+[project.urls]
+Homepage = "https://keithxc.github.io/agyd/"
+Repository = "https://github.com/keithxc/agyd"
+Issues = "https://github.com/keithxc/agyd/issues"
 
 [project.scripts]
 agyd = "agyd.cli:main"
