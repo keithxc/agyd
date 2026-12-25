@@ -190,6 +190,9 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
         else:
             app._set_toast("没有可重试的用户消息")
     elif low == "/rename":
+        if not app.active_id:
+            app._set_toast("当前没有打开的对话")
+            return
         new_t = run_prompt_modal(stdscr, "重命名对话", "输入新标题：", str(app.detail.get("title") or ""))
         if new_t:
             try:
@@ -200,6 +203,9 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
             except AgydAPIError as exc:
                 app._set_toast(str(exc))
     elif low == "/pin":
+        if not app.active_id:
+            app._set_toast("当前没有打开的对话")
+            return
         nxt = not bool(app.detail.get("pinned"))
         try:
             app.client.update_conversation(app.active_id, pinned=nxt)
@@ -208,24 +214,17 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
         except AgydAPIError as exc:
             app._set_toast(str(exc))
     elif low == "/archive":
-        try:
-            app.client.update_conversation(app.active_id, archived=True)
-            app._set_toast("已归档此对话")
-            app._async_fetch_list()
-        except AgydAPIError as exc:
-            app._set_toast(str(exc))
+        if not app.active_id:
+            app._set_toast("当前没有可归档的对话")
+            return
+        app.archive_conversation(app.active_id, archived=not bool(app.detail.get("archived")))
     elif low == "/delete":
+        if not app.active_id:
+            app._set_toast("当前没有可删除的对话")
+            return
         confirm = run_prompt_modal(stdscr, "永久删除对话", "输入 DELETE 确认永久删除：")
         if confirm == "DELETE":
-            try:
-                app.client.delete_conversation(app.active_id)
-                app.active_id = ""
-                app.detail = {}
-                app.messages = []
-                app._set_toast("已永久删除")
-                app._async_fetch_list()
-            except AgydAPIError as exc:
-                app._set_toast(str(exc))
+            app.delete_conversation(app.active_id)
     elif low in ("/plan", "/grill-me", "/compact", "/goal", "/boost", "/learn"):
         app.input_buf.set_text(stripped + " ")
     elif low == "/help":
@@ -416,7 +415,7 @@ def action_quick_menu(
         ("/rename", "✎ 重命名当前对话"),
         ("/pin", f"{'★ 取消置顶' if app.detail.get('pinned') else '★ 置顶当前对话'}"),
         ("/more", "↑ 加载更早历史消息"),
-        ("/archive", "📦 归档当前对话"),
+        ("/archive", "📦 取消归档当前对话" if app.detail.get("archived") else "📦 归档当前对话"),
         ("/delete", "🗑 永久删除当前对话"),
         ("__sep__1", "─────────────────────"),
         ("__palette__", "⌘ 打开全部快捷命令面板… (F1)"),

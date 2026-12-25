@@ -206,6 +206,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             tree_top += 1
 
         vis_rows = max(1, body_bot - tree_top)
+        app.layout_info["sidebar_vis_rows"] = vis_rows
         total_rows = len(app.sidebar_rows)
         if total_rows:
             app.sidebar_idx = max(0, min(app.sidebar_idx, total_rows - 1))
@@ -268,7 +269,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                 is_unread_done = cid in getattr(app, "unread_done_ids", set())
                 prefix = "!" if apr > 0 else ("●" if conv.get("is_running") else ("✓" if is_unread_done else ("★" if conv.get("pinned") else "·")))
                 ws_tag = f"[{conv.get('workspace_label')}] " if (item.get("group_id") == "__pinned__" and conv.get("workspace_label")) else ""
-                done_suffix = " [完成]" if is_unread_done else ""
+                is_archived = bool(conv.get("archived"))
+                done_suffix = " [完成]" if is_unread_done else (" [档]" if is_archived else "")
                 raw_lbl = f"   {prefix} {ws_tag}{conv.get('title') or cid[:8]}{done_suffix}"
                 line_txt = truncate_width(raw_lbl, sidebar_w - 1)
                 padded = line_txt + " " * max(0, sidebar_w - 1 - display_width(line_txt))
@@ -284,6 +286,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                     attr = curses.color_pair(P_CYAN) | curses.A_BOLD
                 elif conv.get("is_running"):
                     attr = curses.color_pair(P_GREEN)
+                elif is_archived:
+                    attr = curses.color_pair(P_MUTED)
                 else:
                     attr = curses.color_pair(P_NORMAL)
                 _safe_addstr(stdscr, row_y, 0, padded, attr)
@@ -377,7 +381,10 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             banner = f"  ─── ✓ 本轮回复已完成{meta_txt} ───"
             lines.append(("done_ok", banner, []))
     if not lines:
-        lines = [("muted", "  暂无消息，在下方输入指令，或点击左侧项目 [+] 新建桌面对话。", [])]
+        if app.detail.get("_loading"):
+            lines = [("muted", "  ◌ 正在加载对话内容…", [])]
+        else:
+            lines = [("muted", "  暂无消息，在下方输入指令，或点击左侧项目 [+] 新建桌面对话。", [])]
 
     vis_h = max(1, body_bot - chat_top)
     max_scroll = max(0, len(lines) - vis_h)

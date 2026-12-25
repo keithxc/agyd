@@ -672,4 +672,130 @@ def test_automations_and_other_folders_are_separated() -> None:
     assert other_cids == ["c-other"]
 
 
+def test_archive_switches_right_pane_and_keeps_sidebar_scroll_steady(tmp_path: Path, monkeypatch: Any) -> None:
+    from agyd.tui import AgydTUI
+
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    app.collapsed_groups = set()
+    app.layout_info["sidebar_vis_rows"] = 4
+    monkeypatch.setattr(app, "_is_loopback_hub", lambda: False)
+
+    archived_calls: list[tuple[str, bool | None]] = []
+    opened: list[str] = []
+    fetched: list[str] = []
+
+    monkeypatch.setattr(
+        client,
+        "update_conversation",
+        lambda cid, **kw: archived_calls.append((cid, kw.get("archived"))) or {"ok": True},
+    )
+
+    def _fake_open(cid: str, restart_sse: bool = True) -> None:
+        opened.append(cid)
+        app.active_id = cid
+
+    monkeypatch.setattr(app, "_async_open_conv", _fake_open)
+    monkeypatch.setattr(app, "_async_fetch_list", lambda select_id="": fetched.append(select_id))
+
+    app.projects = [
+        {"id": "p1", "name": "alpha", "is_git": True, "is_system": False},
+        {"id": "p2", "name": "beta", "is_git": True, "is_system": False},
+    ]
+    app.conversations = [
+        {"id": "c1", "title": "A1", "project_id": "p1", "updated_at": "2026-12-25T10:00:00Z"},
+        {"id": "c2", "title": "A2", "project_id": "p1", "updated_at": "2026-12-25T09:00:00Z"},
+        {"id": "c3", "title": "A3", "project_id": "p1", "updated_at": "2026-12-25T08:00:00Z"},
+        {"id": "c4", "title": "B1", "project_id": "p2", "updated_at": "2026-12-25T07:00:00Z"},
+        {"id": "c5", "title": "B2", "project_id": "p2", "updated_at": "2026-12-25T06:00:00Z"},
+    ]
+    # Sidebar rows: [0:p1, 1:c1, 2:c2, 3:c3, 4:p2, 5:c4, 6:c5]
+    app.active_id = "c2"
+    app.detail = {"id": "c2", "title": "A2"}
+    app.messages = [{"role": "user", "text": "stale archived message"}]
+    app._rebuild_sidebar(keep_conv_id="c2")
+    app.sidebar_scroll = 1
+    assert app.sidebar_idx == 2
+
+    # 1) Archiving active c2 switches right pane immediately to next sibling c3 without jumping scroll!
+    assert app.archive_conversation("c2", archived=True) is True
+    assert archived_calls == [("c2", True)]
+    assert app.active_id == "c3"
+    assert opened == ["c3"]
+    assert app.detail.get("id") == "c3" and app.detail.get("_loading") is True
+    assert app.messages == []
+    assert app.sidebar_idx == 2
+    assert app.sidebar_rows[app.sidebar_idx]["conv"]["id"] == "c3"
+    assert app.sidebar_scroll == 1
+    assert fetched[-1] == "c3"
+
+    # 2) Archiving a NON-active conversation (c4) from sidebar leaves right pane on c3 and keeps cursor on c5!
+    app.sidebar_idx = 4  # [0:p1, 1:c1, 2:c3, 3:p2, 4:c4, 5:c5]
+    app.sidebar_scroll = 1
+    assert app.sidebar_rows[4]["conv"]["id"] == "c4"
+    assert app.archive_conversation("c4", archived=True) is True
+    assert app.active_id == "c3"  # Right pane untouched
+    assert app.sidebar_rows[app.sidebar_idx]["conv"]["id"] == "c5"
+    assert app.sidebar_idx == 4
+    assert app.sidebar_scroll == 1
+    assert fetched[-1] == ""  # Must NOT yank sidebar selection back to c3 on list_ok
+
+    # 3) Stale list_ok that still includes c2/c4 due to Hub cache lag stays filtered out
+    app.events.put(
+        (
+            "list_ok",
+            (
+                {
+                    "bridge": {"can_send": True},
+                    "projects": app.projects,
+                    "conversations": [
+                        {"id": "c1", "title": "A1", "project_id": "p1", "updated_at": "2026-12-25T10:00:00Z"},
+                        {"id": "c2", "title": "A2", "project_id": "p1", "updated_at": "2026-12-25T09:00:00Z"},
+                        {"id": "c3", "title": "A3", "project_id": "p1", "updated_at": "2026-12-25T08:00:00Z"},
+                        {"id": "c5", "title": "B2", "project_id": "p2", "updated_at": "2026-12-25T06:00:00Z"},
+                    ],
+                },
+                "",
+            ),
+        )
+    )
+    app._drain_events()
+    assert [c["id"] for c in app.conversations] == ["c1", "c3", "c5"]
+    assert app.sidebar_rows[app.sidebar_idx]["conv"]["id"] == "c5"
+
+    # 4) Archiving the ONLY conversation inside a folder (c5 in p2 -> p2 drops to empty_projs)
+    #    advances smoothly to nearest visible conversation (c3) instead of jumping to empty_projs
+    app.active_id = "c5"
+    app._rebuild_sidebar(keep_conv_id="c5")
+    assert app.archive_conversation("c5", archived=True) is True
+    assert app.active_id == "c3"
+    assert app.sidebar_rows[app.sidebar_idx]["conv"]["id"] == "c3"
+
+    # 5) Externally archived active conversation via list_ok automatically switches away or clears right pane
+    app.detail = {"id": "c3", "title": "A3"}
+    app.messages = [{"role": "assistant", "text": "old"}]
+    app.events.put(
+        (
+            "list_ok",
+            (
+                {
+                    "bridge": {"can_send": True},
+                    "projects": app.projects,
+                    "conversations": [{"id": "c1", "title": "A1", "project_id": "p1", "updated_at": "2026-12-25T10:00:00Z"}],
+                },
+                "",
+            ),
+        )
+    )
+    app._drain_events()
+    assert app.active_id == "c1"
+
+    # 6) Archiving the very last conversation clears the right pane completely
+    assert app.archive_conversation("c1", archived=True) is True
+    assert app.active_id == ""
+    assert app.detail == {}
+    assert app.messages == []
+
+
+
 

@@ -148,6 +148,8 @@ class AgydTUI:
         self._sse_close: Callable[[], None] | None = None
         self._sse_thread: threading.Thread | None = None
         self._last_list_refresh = 0.0
+        self._list_req_seq: int = 0
+        self._pending_hidden_ids: dict[str, float] = {}
         self._running = True
 
     def _is_loopback_hub(self) -> bool:
@@ -415,12 +417,27 @@ class AgydTUI:
         self._sse_thread = th
         th.start()
 
-    def _rebuild_sidebar(self, keep_conv_id: str = "") -> None:
+    def _rebuild_sidebar(
+        self,
+        keep_conv_id: str = "",
+        *,
+        anchor_pos: tuple[int, int] | None = None,
+    ) -> None:
         prev_selected_cid = keep_conv_id
-        if not prev_selected_cid and 0 <= self.sidebar_idx < len(self.sidebar_rows):
+        prev_group_id = ""
+        old_idx = self.sidebar_idx
+        old_scroll = self.sidebar_scroll
+        if anchor_pos is not None:
+            old_idx, old_scroll = anchor_pos
+
+        if 0 <= self.sidebar_idx < len(self.sidebar_rows):
             cur = self.sidebar_rows[self.sidebar_idx]
             if cur["kind"] == "conv":
-                prev_selected_cid = str(cur["conv"].get("id") or "")
+                if not prev_selected_cid:
+                    prev_selected_cid = str(cur["conv"].get("id") or "")
+            elif cur["kind"] == "group" and not prev_selected_cid:
+                prev_group_id = str(cur.get("group_id") or "")
+
         self.sidebar_rows = build_sidebar_rows(
             self.conversations,
             self.projects,
@@ -429,23 +446,241 @@ class AgydTUI:
             active_conv_id=self.active_id,
             done_ids=self.unread_done_ids,
         )
+
+        new_idx: int | None = None
         if prev_selected_cid:
             for idx, r in enumerate(self.sidebar_rows):
                 if r["kind"] == "conv" and str(r["conv"].get("id") or "") == prev_selected_cid:
-                    self.sidebar_idx = idx
-                    return
-        if self.sidebar_rows:
-            self.sidebar_idx = max(0, min(self.sidebar_idx, len(self.sidebar_rows) - 1))
+                    new_idx = idx
+                    break
+        if new_idx is None and prev_group_id:
+            for idx, r in enumerate(self.sidebar_rows):
+                if r["kind"] == "group" and str(r.get("group_id") or "") == prev_group_id:
+                    new_idx = idx
+                    break
+
+        if new_idx is not None:
+            self.sidebar_idx = new_idx
+        elif self.sidebar_rows:
+            self.sidebar_idx = max(0, min(old_idx, len(self.sidebar_rows) - 1))
         else:
             self.sidebar_idx = 0
+            self.sidebar_scroll = 0
+            return
+
+        total_rows = len(self.sidebar_rows)
+        vis_rows = int(self.layout_info.get("sidebar_vis_rows") or 0)
+        if vis_rows > 0:
+            max_scroll = max(0, total_rows - vis_rows)
+            if self.sidebar_idx < old_scroll or self.sidebar_idx >= old_scroll + vis_rows:
+                visual_offset = max(0, min(vis_rows - 1, old_idx - old_scroll))
+                self.sidebar_scroll = max(0, min(max_scroll, self.sidebar_idx - visual_offset))
+            else:
+                self.sidebar_scroll = max(0, min(max_scroll, old_scroll))
+        else:
+            self.sidebar_scroll = max(0, min(old_scroll, max(0, total_rows - 1)))
+
+    def _pick_neighbor_conv_id(self, removed_cid: str, *, valid_ids: set[str] | None = None) -> str:
+        """Choose the most natural adjacent conversation after archiving/deleting `removed_cid`."""
+
+        def _ok(cid: str) -> bool:
+            if not cid or cid == removed_cid:
+                return False
+            if valid_ids is not None and cid not in valid_ids:
+                return False
+            return True
+
+        pos = -1
+        gid = ""
+        for idx, row in enumerate(self.sidebar_rows):
+            if row["kind"] == "conv" and str(row["conv"].get("id") or "") == removed_cid:
+                pos = idx
+                gid = str(row.get("group_id") or "")
+                break
+
+        if pos >= 0:
+            # 1) Next sibling in the same folder/group
+            for idx in range(pos + 1, len(self.sidebar_rows)):
+                r = self.sidebar_rows[idx]
+                if r["kind"] == "group":
+                    break
+                if r["kind"] == "conv" and str(r.get("group_id") or "") == gid:
+                    cid = str(r["conv"].get("id") or "")
+                    if _ok(cid):
+                        return cid
+            # 2) Previous sibling in the same folder/group
+            for idx in range(pos - 1, -1, -1):
+                r = self.sidebar_rows[idx]
+                if r["kind"] == "group":
+                    break
+                if r["kind"] == "conv" and str(r.get("group_id") or "") == gid:
+                    cid = str(r["conv"].get("id") or "")
+                    if _ok(cid):
+                        return cid
+            # 3) Nearest visible conversation below in any group
+            for idx in range(pos + 1, len(self.sidebar_rows)):
+                r = self.sidebar_rows[idx]
+                if r["kind"] == "conv":
+                    cid = str(r["conv"].get("id") or "")
+                    if _ok(cid):
+                        return cid
+            # 4) Nearest visible conversation above in any group
+            for idx in range(pos - 1, -1, -1):
+                r = self.sidebar_rows[idx]
+                if r["kind"] == "conv":
+                    cid = str(r["conv"].get("id") or "")
+                    if _ok(cid):
+                        return cid
+
+        # 5) Fallback when the removed item was inside a collapsed group or filtered out
+        cids = [str(c.get("id") or "") for c in self.conversations if c.get("id")]
+        if removed_cid in cids:
+            cpos = cids.index(removed_cid)
+            for cid in cids[cpos + 1 :] + list(reversed(cids[:cpos])):
+                if _ok(cid):
+                    return cid
+        for cid in cids:
+            if _ok(cid):
+                return cid
+        if valid_ids:
+            for cid in sorted(valid_ids):
+                if _ok(cid):
+                    return cid
+        return ""
+
+    def _clear_active_conversation(self) -> None:
+        """Stop active SSE stream and reset right-pane state cleanly when no conversation remains."""
+        self._stop_sse()
+        self.active_id = ""
+        self.detail = {}
+        self.messages = []
+        self.steps = []
+        self.artifacts = []
+        self.pending_approvals = []
+        self.active_question = None
+        self.pending_feedback_artifact = None
+        self.queued_messages = []
+        self.is_running = False
+        self.active_tool = ""
+        self.run_started_at = 0.0
+        self.completed_info = None
+        self.has_more = False
+        self.min_step = 0
+        self.max_step = 0
+        self.chat_scroll = 0
+        self.chat_max_scroll = 0
+        self.pin_bottom = True
+
+    def _prepare_conv_switch(self, next_conv_id: str) -> None:
+        """Immediately vacate stale archived/deleted right-pane messages while the next conversation loads."""
+        nxt_meta = next((c for c in self.conversations if str(c.get("id") or "") == next_conv_id), {})
+        self._stop_sse()
+        self.detail = {
+            "id": next_conv_id,
+            "title": str(nxt_meta.get("title") or next_conv_id[:8]),
+            "workspace_label": str(nxt_meta.get("workspace_label") or ""),
+            "project_id": str(nxt_meta.get("project_id") or ""),
+            "_loading": True,
+        }
+        self.messages = []
+        self.steps = []
+        self.artifacts = []
+        self.pending_approvals = []
+        self.active_question = None
+        self.pending_feedback_artifact = None
+        self.queued_messages = []
+        self.is_running = False
+        self.active_tool = ""
+        self.run_started_at = 0.0
+        self.completed_info = None
+        self.has_more = False
+        self.min_step = 0
+        self.max_step = 0
+        self.chat_scroll = 0
+        self.chat_max_scroll = 0
+        self.pin_bottom = True
+
+    def _remove_conv_and_advance(self, conv_id: str, *, toast_prefix: str) -> None:
+        """Optimistically remove an archived/deleted conversation without sidebar jump or stale right pane."""
+        was_active = conv_id == self.active_id
+        anchor_idx = self.sidebar_idx
+        for idx, row in enumerate(self.sidebar_rows):
+            if row["kind"] == "conv" and str(row["conv"].get("id") or "") == conv_id:
+                anchor_idx = idx
+                break
+        anchor_pos = (anchor_idx, self.sidebar_scroll)
+
+        next_cid = self._pick_neighbor_conv_id(conv_id)
+        self._pending_hidden_ids[conv_id] = time.monotonic() + 8.0
+        self.conversations = [c for c in self.conversations if str(c.get("id") or "") != conv_id]
+        self.unread_done_ids.discard(conv_id)
+        self._known_running_ids.discard(conv_id)
+
+        if was_active:
+            if next_cid:
+                self._prepare_conv_switch(next_cid)
+                self._async_open_conv(next_cid)
+                self._set_toast(f"{toast_prefix}，已切换至下一条对话", 2.5)
+            else:
+                self._clear_active_conversation()
+                self._set_toast(f"{toast_prefix}（当前无其他会话）", 2.5)
+        else:
+            self._set_toast(toast_prefix, 2.0)
+
+        self._rebuild_sidebar(keep_conv_id=next_cid, anchor_pos=anchor_pos)
+        self._async_fetch_list(select_id=next_cid if was_active else "")
+
+    def archive_conversation(self, conv_id: str, *, archived: bool = True) -> bool:
+        """Archive or unarchive a conversation with instant right-pane handoff and steady sidebar scroll."""
+        cid = str(conv_id or "").strip()
+        if not cid:
+            self._set_toast("当前没有可归档的对话")
+            return False
+        try:
+            self.client.update_conversation(cid, archived=archived)
+        except AgydAPIError as exc:
+            self._set_toast(str(exc))
+            return False
+
+        if archived and not self.include_archived:
+            self._remove_conv_and_advance(cid, toast_prefix="已归档此对话")
+            return True
+
+        self._pending_hidden_ids.pop(cid, None)
+        for c in self.conversations:
+            if str(c.get("id") or "") == cid:
+                c["archived"] = bool(archived)
+                break
+        if cid == self.active_id and self.detail:
+            self.detail["archived"] = bool(archived)
+        self._set_toast("已归档此对话" if archived else "已取消归档", 2.0)
+        self._rebuild_sidebar(keep_conv_id=cid)
+        self._async_fetch_list(select_id=cid if cid == self.active_id else "")
+        return True
+
+    def delete_conversation(self, conv_id: str) -> bool:
+        """Permanently delete a conversation with instant right-pane handoff and steady sidebar scroll."""
+        cid = str(conv_id or "").strip()
+        if not cid:
+            self._set_toast("当前没有可删除的对话")
+            return False
+        try:
+            self.client.delete_conversation(cid)
+        except AgydAPIError as exc:
+            self._set_toast(str(exc))
+            return False
+        self._remove_conv_and_advance(cid, toast_prefix="已永久删除")
+        return True
 
     def _async_fetch_list(self, select_id: str = "") -> None:
         self._last_list_refresh = time.monotonic()
+        self._list_req_seq += 1
+        req_seq = self._list_req_seq
 
         def _job() -> None:
             try:
                 data = self.client.list_conversations(limit=100, include_archived=self.include_archived)
-                self.events.put(("list_ok", (data, select_id)))
+                self.events.put(("list_ok", (req_seq, data, select_id)))
             except Exception as exc:
                 self.events.put(("toast", f"拉取列表失败: {exc}"))
 
@@ -544,13 +779,40 @@ class AgydTUI:
             if kind == "toast":
                 self._set_toast(str(payload))
             elif kind == "list_ok":
-                data, wanted = payload
+                if len(payload) == 3:
+                    req_seq, data, wanted = payload
+                    if req_seq < self._list_req_seq:
+                        continue
+                else:
+                    data, wanted = payload
                 self.bridge = data.get("bridge") or {}
                 local_projs = scan_local_projects() if self._is_loopback_hub() else []
                 self.projects = merge_projects(data.get("projects") or [], local_projs)
-                self.conversations = data.get("conversations") or []
+                raw_convs = list(data.get("conversations") or [])
+                now_m = time.monotonic()
+                if self._pending_hidden_ids:
+                    raw_ids = {str(c.get("id") or "") for c in raw_convs if c.get("id")}
+                    self._pending_hidden_ids = {
+                        cid: exp
+                        for cid, exp in self._pending_hidden_ids.items()
+                        if exp > now_m and cid in raw_ids
+                    }
+                    if not self.include_archived and self._pending_hidden_ids:
+                        raw_convs = [c for c in raw_convs if str(c.get("id") or "") not in self._pending_hidden_ids]
 
-                all_ids = {str(c.get("id") or "") for c in self.conversations if c.get("id")}
+                all_ids = {str(c.get("id") or "") for c in raw_convs if c.get("id")}
+                active_missing = bool(self.active_id) and (self.active_id not in all_ids)
+                fallback_after_missing = (
+                    self._pick_neighbor_conv_id(self.active_id, valid_ids=all_ids) if active_missing else ""
+                )
+                anchor_pos = (self.sidebar_idx, self.sidebar_scroll)
+                if active_missing:
+                    for idx, row in enumerate(self.sidebar_rows):
+                        if row["kind"] == "conv" and str(row["conv"].get("id") or "") == self.active_id:
+                            anchor_pos = (idx, self.sidebar_scroll)
+                            break
+
+                self.conversations = raw_convs
                 cur_running = {str(c.get("id") or "") for c in self.conversations if c.get("is_running") and c.get("id")}
                 # Prune deleted or re-running conversations from unread done badges
                 self.unread_done_ids &= (all_ids - cur_running)
@@ -573,7 +835,9 @@ class AgydTUI:
                 self._known_running_ids = cur_running
                 self._list_initialized = True
 
-                target = wanted or self.active_id or self.initial_conv_id
+                target = wanted or (fallback_after_missing if active_missing else self.active_id) or self.initial_conv_id
+                if target and target not in all_ids:
+                    target = ""
                 if not target and self.conversations:
                     # Prefer pending approval -> last remembered conversation -> running -> newest
                     saved_cid = self.client.config.last_conv_id
@@ -583,11 +847,16 @@ class AgydTUI:
                         saved_match or next((c for c in self.conversations if c.get("is_running")), self.conversations[0]),
                     )
                     target = str(prio["id"])
-                self._rebuild_sidebar(keep_conv_id=target if wanted else "")
+
+                keep_cid = target if (wanted or active_missing) else ""
+                self._rebuild_sidebar(keep_conv_id=keep_cid, anchor_pos=anchor_pos)
                 if target and (target != self.active_id or not self.detail):
-                    if any(c.get("id") == target for c in self.conversations):
-                        self._async_open_conv(target)
-                        self._rebuild_sidebar(keep_conv_id=target)
+                    if active_missing and target != self.active_id:
+                        self._prepare_conv_switch(target)
+                    self._async_open_conv(target)
+                    self._rebuild_sidebar(keep_conv_id=target, anchor_pos=anchor_pos)
+                elif not target and active_missing and self.bridge.get("connected", True) is not False:
+                    self._clear_active_conversation()
             elif kind == "detail_ok":
                 det, should_start_sse = payload
                 if det.get("id") != self.active_id:
@@ -783,17 +1052,21 @@ class AgydTUI:
         body_bot = self.layout_info.get("body_bot", 20)
         if mkind == "wheel_up":
             if sidebar_w and mx < sidebar_w and body_top <= my < body_bot:
+                vis_rows = max(1, int(self.layout_info.get("sidebar_vis_rows") or max(1, body_bot - body_top - 1)))
                 self.sidebar_scroll = max(0, self.sidebar_scroll - 3)
-                self.sidebar_idx = max(0, self.sidebar_idx - 3)
+                self.sidebar_idx = max(0, min(self.sidebar_idx - 3, self.sidebar_scroll + vis_rows - 1))
             else:
                 self.pin_bottom = False
                 self.chat_scroll = max(0, self.chat_scroll - 3)
             return
         if mkind == "wheel_down":
             if sidebar_w and mx < sidebar_w and body_top <= my < body_bot:
-                max_s = max(0, len(self.sidebar_rows) - 1)
-                self.sidebar_scroll = min(max_s, self.sidebar_scroll + 3)
-                self.sidebar_idx = min(max_s, self.sidebar_idx + 3)
+                total_r = len(self.sidebar_rows)
+                vis_rows = max(1, int(self.layout_info.get("sidebar_vis_rows") or max(1, body_bot - body_top - 1)))
+                max_scroll = max(0, total_r - vis_rows)
+                self.sidebar_scroll = min(max_scroll, self.sidebar_scroll + 3)
+                max_idx = max(0, total_r - 1)
+                self.sidebar_idx = max(self.sidebar_scroll, min(max_idx, self.sidebar_idx + 3))
             else:
                 self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 3)
                 if self.chat_scroll >= self.chat_max_scroll:
@@ -1177,12 +1450,7 @@ class AgydTUI:
                 self._set_toast(str(exc))
         elif key in ("x", "X") and item["kind"] == "conv":
             conv = item["conv"]
-            try:
-                self.client.update_conversation(str(conv["id"]), archived=not bool(conv.get("archived")))
-                self._set_toast("已切换归档状态")
-                self._async_fetch_list()
-            except AgydAPIError as exc:
-                self._set_toast(str(exc))
+            self.archive_conversation(str(conv["id"]), archived=not bool(conv.get("archived")))
 
     def _handle_input_key(self, stdscr: curses.window, key: Any) -> None:
         if key == "\n":  # Ctrl-J inserts newline cleanly (Enter is \r under curses.nonl())
