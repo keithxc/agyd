@@ -317,6 +317,19 @@ def test_running_queue_send_now_and_approval_interception() -> None:
     assert app.pending_approvals == []
     assert len(sent) == 1
 
+    # 4) Default approval_intercept is False (Turbo pass-through) and toggles cleanly
+    assert app.approval_intercept is False
+
+
+def test_desktop_permission_preset_reader(tmp_path: Path) -> None:
+    from agyd.projects import read_desktop_permission_preset
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"userSettings": {"permissionPreset": "AGENT_PERMISSION_PRESET_TURBO"}}), encoding="utf-8")
+    assert read_desktop_permission_preset(cfg) == "AGENT_PERMISSION_PRESET_TURBO"
+    cfg.write_text(json.dumps({"userSettings": {"permissionPreset": "AGENT_PERMISSION_PRESET_AUTO"}}), encoding="utf-8")
+    assert read_desktop_permission_preset(cfg) == "AGENT_PERMISSION_PRESET_AUTO"
+
 
 def test_live_tools_role_renders_in_chat_lines() -> None:
     msgs = [

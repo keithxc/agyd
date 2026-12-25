@@ -40,7 +40,8 @@ SLASH_OPTIONS: list[tuple[str, str]] = [
     ("/more", "/more · 加载更早的历史消息"),
     ("/find", "/find · 筛选左侧会话与项目"),
     ("/archived", "/archived · 显示/隐藏已归档对话"),
-    ("/approval-mode", "/approval-mode · 切换终端接管审批 / 桌面审批"),
+    ("/turbo", "/turbo · 切换免确认(遵循桌面Turbo) / 终端手动审批 (^K)"),
+    ("/approval-mode", "/approval-mode · 切换免确认(遵循桌面Turbo) / 终端手动审批 (^K)"),
     ("/rename", "/rename · 重命名当前对话"),
     ("/pin", "/pin · 置顶/取消置顶"),
     ("/archive", "/archive · 归档当前对话"),
@@ -144,7 +145,7 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
         app.include_archived = not app.include_archived
         app._set_toast("已显示归档对话" if app.include_archived else "已隐藏归档对话")
         app._async_fetch_list()
-    elif low == "/approval-mode":
+    elif low in ("/approval-mode", "/turbo"):
         action_toggle_approval_mode(app)
     elif low == "/retry":
         last_u = next((m.get("text") for m in reversed(app.messages) if m.get("role") == "user" and m.get("text")), "")
@@ -220,15 +221,25 @@ def action_send_now(app: Any) -> None:
 
 
 def action_toggle_approval_mode(app: Any) -> None:
-    if not app.active_id:
-        return
-    nxt = not app.mobile_approval_enabled
+    """Toggle between default Turbo pass-through (no terminal interception) and terminal manual approval."""
+    nxt = not bool(app.approval_intercept)
+    app.approval_intercept = nxt
     try:
-        app.client.set_approval_mode(app.active_id, nxt)
-        app.mobile_approval_enabled = nxt
-        app._set_toast("已开启终端/远程接管审批" if nxt else "已切回桌面弹窗审批", 3.0)
-    except AgydAPIError as exc:
-        app._set_toast(str(exc))
+        save_config(approval_intercept=nxt)
+    except Exception:
+        pass
+    if app.active_id:
+        try:
+            app.client.set_approval_mode(app.active_id, nxt)
+            app.mobile_approval_enabled = nxt
+            app._start_sse(app.active_id, app.max_step)
+        except AgydAPIError as exc:
+            app._set_toast(str(exc))
+            return
+    if nxt:
+        app._set_toast("🛡 已开启终端手动审批（敏感工具执行前在 agyd 弹窗确认）", 3.5)
+    else:
+        app._set_toast(f"⚡ 已切回免确认模式（遵循桌面预设：{app.desktop_preset_short}）", 3.5)
 
 
 def action_approval(app: Any, stdscr: curses.window) -> None:

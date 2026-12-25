@@ -42,7 +42,7 @@ def _safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -
 
 
 def draw_rounded_box(win: curses.window, title: str, footer: str, border_pair: int = P_BORDER_FOCUS) -> None:
-    """Draw a Snacks/Neovim-style rounded floating frame (`╭─╮│╰─╯`)."""
+    """Draw a Snacks/Neovim-style rounded floating frame (`╭─╮│╰─╯`) with top-right clickable [✕]."""
     h, w = win.getmaxyx()
     if h < 4 or w < 10:
         return
@@ -53,9 +53,18 @@ def draw_rounded_box(win: curses.window, title: str, footer: str, border_pair: i
         _safe_addstr(win, row, w - 1, "│", b_attr)
     _safe_addstr(win, h - 1, 0, "╰" + "─" * (w - 2) + "╯", b_attr)
     if title:
-        _safe_addstr(win, 0, 2, f" {title} ", curses.color_pair(P_CYAN) | curses.A_BOLD)
+        _safe_addstr(win, 0, 2, truncate_width(f" {title} ", max(6, w - 10)), curses.color_pair(P_CYAN) | curses.A_BOLD)
+    if w >= 16:
+        _safe_addstr(win, 0, w - 6, " [✕] ", curses.color_pair(P_RED) | curses.A_BOLD)
     if footer:
-        _safe_addstr(win, h - 1, 2, f" {footer} ", curses.color_pair(P_MUTED))
+        _safe_addstr(win, h - 1, 2, truncate_width(f" {footer} ", max(6, w - 4)), curses.color_pair(P_MUTED))
+
+
+def _is_close_click(rel_y: int, rel_x: int, mh: int, mw: int) -> bool:
+    """Return True if mouse click hit the top-right [✕] button or outside the modal frame."""
+    if rel_y < 0 or rel_y >= mh or rel_x < 0 or rel_x >= mw:
+        return True
+    return rel_y == 0 and rel_x >= mw - 6
 
 
 def _make_modal(
@@ -82,17 +91,16 @@ def _make_modal(
 
 
 def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: str = "") -> str | None:
-    """Single-line UTF-8/CJK text prompt modal with accurate cursor tracking. Enter confirms, Esc cancels."""
+    """Single-line UTF-8/CJK text prompt modal with keyboard + clickable [✓ 确认] / [✕ 取消] buttons."""
     buf = list(initial)
     cursor = len(buf)
     while True:
-        win, _, _ = _make_modal(stdscr, 0.30, 0.74, title, "Enter 确认 · Ctrl-U 清空 · Esc 取消", min_h=9)
+        win, my, mx = _make_modal(stdscr, 0.34, 0.74, title, "Enter/点确认 · Ctrl-U 清空 · Esc/点取消", min_h=11)
         mh, mw = win.getmaxyx()
         _safe_addstr(win, 2, 2, subtitle, curses.color_pair(P_MUTED))
         field_w = max(12, mw - 6)
         text = "".join(buf)
 
-        # Horizontal scroll around cursor so cursor stays inside box
         prefix_w = display_width(text[:cursor])
         skip = max(0, prefix_w - (field_w - 2))
         vis_chars: list[str] = []
@@ -118,6 +126,17 @@ def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: 
         _safe_addstr(win, 4, 2, "╭" + "─" * (field_w + 1) + "╮", curses.color_pair(P_ACCENT))
         _safe_addstr(win, 5, 2, "│ " + vis + " " * max(0, field_w - display_width(vis)) + "│", curses.A_BOLD)
         _safe_addstr(win, 6, 2, "╰" + "─" * (field_w + 1) + "╯", curses.color_pair(P_ACCENT))
+
+        btn_y = min(mh - 3, 8)
+        ok_lbl, cancel_lbl, clr_lbl = " ✓ 确认 (Enter) ", " ✕ 取消 (Esc) ", " 清空 (^U) "
+        ok_x = 2
+        can_x = ok_x + display_width(ok_lbl) + 2
+        clr_x = can_x + display_width(cancel_lbl) + 2
+        _safe_addstr(win, btn_y, ok_x, ok_lbl, curses.color_pair(P_BTN_ALLOW) | curses.A_BOLD)
+        _safe_addstr(win, btn_y, can_x, cancel_lbl, curses.color_pair(P_BTN_DENY) | curses.A_BOLD)
+        if clr_x + display_width(clr_lbl) < mw - 2:
+            _safe_addstr(win, btn_y, clr_x, clr_lbl, curses.color_pair(P_MUTED) | curses.A_BOLD)
+
         curses.curs_set(1)
         try:
             win.move(5, min(mw - 3, 4 + cur_x))
@@ -130,6 +149,24 @@ def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: 
             continue
         if key == curses.KEY_RESIZE:
             curses.update_lines_cols()
+            continue
+        if key == curses.KEY_MOUSE:
+            try:
+                _, cx, cy, _, bstate = curses.getmouse()
+            except curses.error:
+                continue
+            if bstate & LEFT_CLICK:
+                rel_y, rel_x = cy - my, cx - mx
+                if _is_close_click(rel_y, rel_x, mh, mw):
+                    return None
+                if rel_y == btn_y:
+                    if ok_x <= rel_x < ok_x + display_width(ok_lbl):
+                        return "".join(buf).strip()
+                    if can_x <= rel_x < can_x + display_width(cancel_lbl):
+                        return None
+                    if clr_x <= rel_x < clr_x + display_width(clr_lbl):
+                        buf.clear()
+                        cursor = 0
             continue
         if key in ("\x1b", 27, "\x03"):
             return None
@@ -213,12 +250,12 @@ def run_picker_modal(
             elif bstate & LEFT_CLICK:
                 rel_y = cy - my
                 rel_x = cx - mx
+                if _is_close_click(rel_y, rel_x, mh, mw):
+                    return None
                 if 2 <= rel_y < 2 + vis_h and 1 <= rel_x < mw - 1:
                     clicked = scroll + (rel_y - 2)
                     if 0 <= clicked < len(options):
                         return options[clicked][0]
-                elif rel_y < 0 or rel_y >= mh or rel_x < 0 or rel_x >= mw:
-                    return None
             continue
         if key in ("\x1b", 27, "q", "\x03"):
             return None
@@ -320,6 +357,8 @@ def run_approval_modal(
             if bstate & LEFT_CLICK:
                 rel_y = cy - my
                 rel_x = cx - mx
+                if _is_close_click(rel_y, rel_x, mh, mw):
+                    return None
                 if rel_y == btn_y:
                     for x1, x2, bid in btn_zones:
                         if x1 <= rel_x <= x2:
@@ -430,6 +469,8 @@ def run_folder_project_modal(stdscr: curses.window, start_dir: Path | None = Non
             elif bstate & LEFT_CLICK:
                 rel_y = cy - my
                 rel_x = cx - mx
+                if _is_close_click(rel_y, rel_x, mh, mw):
+                    return None
                 if 2 <= rel_y < 2 + vis_h and 1 <= rel_x < mw - 1:
                     clicked = scroll + (rel_y - 2)
                     if 0 <= clicked < len(entries):
@@ -547,8 +588,24 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
         custom_val = custom_inputs.get(q_idx, "")
         other_lbl = f" [✎] 其他自定义：{custom_val or '(按 Enter 或点击输入)'}"
         other_attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if opt_idx == len(opts) else curses.color_pair(P_MUTED)
-        if row < mh - 2:
+        if row < mh - 4:
             _safe_addstr(win, row, 2, other_lbl + " " * max(0, mw - 5 - display_width(other_lbl)), other_attr)
+
+        q_btn_y = mh - 3
+        q_btns: list[tuple[int, int, str]] = []
+        qbx = 2
+        q_btn_defs = [("submit", " ✓ 提交答案 (s) ", P_BTN_ALLOW)]
+        if q_idx > 0:
+            q_btn_defs.append(("prev", " ← 上一题 ", P_BTN_ALWAYS))
+        if q_idx + 1 < len(questions):
+            q_btn_defs.append(("next", " 下一题 → ", P_BTN_ALWAYS))
+        q_btn_defs.append(("cancel", " ✕ 取消 (Esc) ", P_BTN_DENY))
+        for qbid, qblbl, qbpair in q_btn_defs:
+            qbw = display_width(qblbl)
+            if qbx + qbw < mw - 2:
+                _safe_addstr(win, q_btn_y, qbx, qblbl, curses.color_pair(qbpair) | curses.A_BOLD)
+                q_btns.append((qbx, qbx + qbw - 1, qbid))
+                qbx += qbw + 2
         win.refresh()
 
         try:
@@ -566,6 +623,24 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
             if bstate & LEFT_CLICK:
                 rel_y = cy - my
                 rel_x = cx - mx
+                if _is_close_click(rel_y, rel_x, mh, mw):
+                    return None
+                if rel_y == q_btn_y:
+                    for x1, x2, qbid in q_btns:
+                        if x1 <= rel_x <= x2:
+                            if qbid == "submit":
+                                ans = format_question_answers(questions, selections, custom_inputs)
+                                if ans:
+                                    return ans
+                            elif qbid == "prev" and q_idx > 0:
+                                q_idx -= 1
+                                opt_idx = 0
+                            elif qbid == "next" and q_idx + 1 < len(questions):
+                                q_idx += 1
+                                opt_idx = 0
+                            elif qbid == "cancel":
+                                return None
+                    continue
                 if opt_start_row <= rel_y < opt_start_row + total_rows and 1 <= rel_x < mw - 1:
                     opt_idx = rel_y - opt_start_row
                     key = "\n"
@@ -675,10 +750,12 @@ def run_artifact_modal(
                 scroll = max(0, scroll - 3)
             elif bstate & WHEEL_DOWN:
                 scroll = min(max_scroll, scroll + 3)
-            elif (bstate & LEFT_CLICK) and request_feedback:
+            elif bstate & LEFT_CLICK:
                 rel_y = cy - my
                 rel_x = cx - mx
-                if rel_y == btn_y:
+                if _is_close_click(rel_y, rel_x, mh, mw):
+                    return None
+                if request_feedback and rel_y == btn_y:
                     for x1, x2, bid in btn_zones:
                         if x1 <= rel_x <= x2:
                             return bid
@@ -716,7 +793,7 @@ def run_diff_modal(stdscr: curses.window, diff_data: dict[str, Any]) -> None:
 
     scroll = 0
     while True:
-        win, _, _ = _make_modal(stdscr, 0.86, 0.90, "Git Diff Review", "滚轮/↑↓/PgUp/PgDn 滚动 · Esc/q 关闭", border_pair=P_ACCENT)
+        win, my, mx = _make_modal(stdscr, 0.86, 0.90, "Git Diff Review", "滚轮/↑↓/PgUp/PgDn 滚动 · Esc/q/点[✕] 关闭", border_pair=P_ACCENT)
         mh, mw = win.getmaxyx()
         vis_h = max(4, mh - 4)
         max_scroll = max(0, len(rows) - vis_h)
@@ -745,13 +822,16 @@ def run_diff_modal(stdscr: curses.window, diff_data: dict[str, Any]) -> None:
             continue
         if key == curses.KEY_MOUSE:
             try:
-                _, _, _, _, bstate = curses.getmouse()
+                _, cx, cy, _, bstate = curses.getmouse()
             except curses.error:
                 continue
             if bstate & WHEEL_UP:
                 scroll = max(0, scroll - 3)
             elif bstate & WHEEL_DOWN:
                 scroll = min(max_scroll, scroll + 3)
+            elif bstate & LEFT_CLICK:
+                if _is_close_click(cy - my, cx - mx, mh, mw):
+                    return
             continue
         if key in ("\x1b", 27, "q", "\x03"):
             return

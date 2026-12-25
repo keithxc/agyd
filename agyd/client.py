@@ -118,9 +118,10 @@ class AgydClient:
         limit: int = 40,
         after_step: int = 0,
         before_step: int = 0,
+        approval_intercept: bool = False,
     ) -> dict[str, Any]:
         escaped = urllib.parse.quote(conv_id, safe="")
-        q: dict[str, Any] = {"limit": limit}
+        q: dict[str, Any] = {"limit": limit, "approval_intercept": 1 if approval_intercept else 0}
         if after_step > 0:
             q["after_step"] = after_step
         if before_step > 0:
@@ -223,6 +224,7 @@ class AgydClient:
         conv_id: str,
         *,
         after_step: int = 0,
+        approval_intercept: bool = False,
         stop_event: threading.Event | None = None,
         on_open: Callable[[Callable[[], None]], None] | None = None,
         timeout: float = 80.0,
@@ -233,7 +235,8 @@ class AgydClient:
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         prefix = parsed.path.rstrip("/")
-        target = f"{prefix}/api/v1/agy/conversations/{escaped}/events?after_step={max(0, after_step)}"
+        ai_flag = 1 if approval_intercept else 0
+        target = f"{prefix}/api/v1/agy/conversations/{escaped}/events?after_step={max(0, after_step)}&approval_intercept={ai_flag}"
         conn: http.client.HTTPConnection = (
             http.client.HTTPSConnection(host, port, timeout=timeout)
             if parsed.scheme == "https"

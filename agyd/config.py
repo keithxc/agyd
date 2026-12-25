@@ -18,6 +18,7 @@ class AgydConfig:
     node_id: str = "agyd-tui"
     default_model: str = ""
     theme: str = ""
+    approval_intercept: bool = False  # Default False -> honor Desktop Turbo without blocking tools
     config_path: Path = DEFAULT_CONFIG_PATH
 
     @property
@@ -66,12 +67,15 @@ def load_config(
     node_id = os.environ.get("AGYD_NODE_ID", "").strip() or stored.get("node_id", "").strip() or "agyd-tui"
     default_model = stored.get("default_model", "").strip()
     theme = os.environ.get("AGYD_THEME", "").strip() or stored.get("theme", "").strip()
+    raw_intercept = os.environ.get("AGYD_APPROVAL_INTERCEPT", stored.get("approval_intercept", "false")).strip().lower()
+    approval_intercept = raw_intercept in ("1", "true", "yes", "on")
     return AgydConfig(
         hub_url=url,
         api_token=token,
         node_id=node_id,
         default_model=default_model,
         theme=theme,
+        approval_intercept=approval_intercept,
         config_path=cfg_path,
     )
 
@@ -82,6 +86,7 @@ def save_config(
     api_token: str | None = None,
     default_model: str | None = None,
     theme: str | None = None,
+    approval_intercept: bool | None = None,
     config_path: Path | None = None,
 ) -> AgydConfig:
     """Persist host-local connection settings with 0600 permissions outside Git."""
@@ -95,6 +100,8 @@ def save_config(
         current["default_model"] = default_model.strip()
     if theme is not None:
         current["theme"] = theme.strip()
+    if approval_intercept is not None:
+        current["approval_intercept"] = "true" if approval_intercept else "false"
 
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cfg_path.with_suffix(".json.tmp")

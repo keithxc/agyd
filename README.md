@@ -33,18 +33,20 @@ agyd
 
 ## TUI Shortcuts, Mouse & Slash Commands
 
-- **Mouse**: click sidebar conversations to switch, click folder groups to collapse/expand, click `[+]` on any folder to start a chat there, click `[+项目]` to add a folder as Project, scroll wheel over sidebar or chat, click Approval / Queue / Top Bar buttons directly
+- **Full Dual Keyboard + Mouse**: every panel, top bar pill, Lualine badge, sidebar row, approval card, queue strip, and modal dialog (including `[✓ 确认]` / `[✕ 取消]` / `[✕]` corner close) works with both mouse click/wheel and keyboard shortcuts
+- **Turbo Default & Permission Mode (`Ctrl-K` / `/turbo` / click `[⚡Turbo]`)**: defaults to pass-through (honoring your Desktop `Turbo` / `Auto` / `Review` preset with zero extra terminal popups); toggle `[🛡需审批]` anytime to intercept sensitive tools in `agyd`
 - **Multi-line input**: `Ctrl-J`, `Shift+Enter`, `Alt+Enter`, trailing `\` + `Enter`, or multi-line bracketed paste insert newlines cleanly; `↑`/`↓` navigate lines or recall sent history
 - **Mid-run Queue & Send Now**: while AGY is running, `Enter` queues the follow-up message; click `[⚡ 立即发送]` or press `Ctrl-G` / `Ctrl+Enter` / `/sendnow` to inject immediately into the running turn
 - **Approvals**: click `[✓ 允许]` / `[✓ 同类放行]` / `[✕ 拒绝]` directly on the card, press `Ctrl-Y` / `F2` for detail modal, or enter `y`/`a`/`n` while approval is pending
+- `F1` / `/` (or click Lualine mode pill / `[⌘]`): open interactive Command Palette
 - `Ctrl-T` / `/todo` (or click the top TODO bar): expand/collapse the multi-item TODO checklist card
 - `Ctrl-R` / `/thought` (or click any `▸ 💭 思考过程` line in chat): expand/collapse thinking process & tool-call details
 - `Ctrl-P` / `/add-project`: browse or create a folder and add it as an Antigravity Project
 - `Ctrl-N` / `/new`: create a new Desktop AGY conversation in any project
 - `Ctrl-A` / `/artifacts`: browse & preview Markdown plans/artifacts + one-key/click `Proceed` approval
-- `Ctrl-D` / `/diff`: open colorized Git diff viewer
-- `Ctrl-O` / `/model`: pick reasoning model
-- `/theme`: switch Neovim colorscheme (`tokyonight-night`, `catppuccin`, `kanagawa`, `gruvbox`, `rose-pine`, `everforest`; auto-reads `~/.local/state/nvim/colorscheme`)
-- `Tab` / `Ctrl-B`: switch focus or toggle left sidebar (`j`/`k`/`h`/`l`/`n`/`a`/`p`/`x`/`/` in sidebar)
-- `PgUp` / `PgDn` / `/more`: scroll & load older history messages
+- `Ctrl-D` / `/diff` (or click Lualine Git branch pill): open colorized Git diff viewer
+- `Ctrl-O` / `/model` (or click `[Model]` pill): pick reasoning model
+- `/theme` (or click `[主题]` / Lualine theme pill): switch Neovim colorscheme (`tokyonight-night`, `catppuccin`, `kanagawa`, `gruvbox`, `rose-pine`, `everforest`; auto-reads `~/.local/state/nvim/colorscheme`)
+- `Tab` / `Ctrl-B`: switch focus or toggle left sidebar (`j`/`k`/`h`/`l`/`n`/`a`/`p`/`x`/`A`/`/` in sidebar)
+- `PgUp` / `PgDn` / `Alt+↑` / `Alt+↓` / mouse wheel / `/more`: scroll & load older history messages
 - `Ctrl-Q` / `Ctrl-C` / `/q`: quit

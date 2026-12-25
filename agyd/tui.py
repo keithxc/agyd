@@ -13,7 +13,14 @@ from typing import Any, Callable
 
 from .client import AgydAPIError, AgydClient
 from .input_buf import MultiLineInput
-from .projects import OTHER_GROUP_ID, build_sidebar_rows, merge_projects, scan_local_projects
+from .projects import (
+    DESKTOP_PERMISSION_PRESETS,
+    OTHER_GROUP_ID,
+    build_sidebar_rows,
+    merge_projects,
+    read_desktop_permission_preset,
+    scan_local_projects,
+)
 from .theme import apply_theme, detect_neovim_theme
 from .tui_actions import (
     SLASH_OPTIONS,
@@ -63,7 +70,10 @@ class AgydTUI:
         self.pending_approvals: list[dict[str, Any]] = []
         self.active_question: dict[str, Any] | None = None
         self.pending_feedback_artifact: dict[str, Any] | None = None
-        self.mobile_approval_enabled = True
+        self.approval_intercept = bool(client.config.approval_intercept)
+        self.mobile_approval_enabled = self.approval_intercept
+        preset_key = read_desktop_permission_preset() if self._is_loopback_hub() else "AGENT_PERMISSION_PRESET_TURBO"
+        self.desktop_preset_short = DESKTOP_PERMISSION_PRESETS.get(preset_key, ("⚡ Turbo", ""))[0]
         self.is_running = False
         self.active_tool = ""
         self.max_step = 0
@@ -150,10 +160,15 @@ class AgydTUI:
 
         def _worker() -> None:
             cursor = after_step
+            intercept = self.approval_intercept
             while not stop.is_set():
                 try:
                     for evt, payload in self.client.stream_events(
-                        conv_id, after_step=cursor, stop_event=stop, on_open=_on_open
+                        conv_id,
+                        after_step=cursor,
+                        approval_intercept=intercept,
+                        stop_event=stop,
+                        on_open=_on_open,
                     ):
                         if stop.is_set():
                             break
@@ -223,7 +238,7 @@ class AgydTUI:
 
         def _job() -> None:
             try:
-                det = self.client.get_detail(conv_id, limit=40)
+                det = self.client.get_detail(conv_id, limit=40, approval_intercept=self.approval_intercept)
                 self.events.put(("detail_ok", (det, restart_sse or changed)))
             except Exception as exc:
                 self.events.put(("toast", f"加载对话失败: {exc}"))
@@ -242,7 +257,7 @@ class AgydTUI:
 
         def _job() -> None:
             try:
-                det = self.client.get_detail(cid, limit=40, before_step=before)
+                det = self.client.get_detail(cid, limit=40, before_step=before, approval_intercept=self.approval_intercept)
                 self.events.put(("older_ok", (cid, det)))
             except Exception as exc:
                 self.events.put(("older_err", str(exc)))
@@ -325,7 +340,10 @@ class AgydTUI:
                     curses.beep()
                 self.active_question = det.get("active_question")
                 self.pending_feedback_artifact = det.get("pending_feedback_artifact")
-                self.mobile_approval_enabled = bool(det.get("mobile_approval_enabled", True))
+                if self._is_loopback_hub():
+                    pkey = read_desktop_permission_preset()
+                    self.desktop_preset_short = DESKTOP_PERMISSION_PRESETS.get(pkey, ("⚡ Turbo", ""))[0]
+                self.mobile_approval_enabled = bool(det.get("mobile_approval_enabled", self.approval_intercept))
                 self.is_running = bool(det.get("is_running"))
                 self.active_tool = str(det.get("active_tool") or "")
                 self.max_step = int(det.get("max_step") or 0)
@@ -514,6 +532,10 @@ class AgydTUI:
                 return "SHIFT_ENTER"
             if code in ("13;5u", "27;5;13~"):
                 return "CTRL_ENTER"
+            if code == "1;3A":
+                return "ALT_UP"
+            if code == "1;3B":
+                return "ALT_DOWN"
             return "ESC_OTHER"
         finally:
             stdscr.nodelay(False)
@@ -610,6 +632,14 @@ class AgydTUI:
                     self.expanded_thoughts.add(mkey)
         elif action == "toggle_todo":
             self.show_todo_expanded = not self.show_todo_expanded
+        elif action == "toggle_archived":
+            self.include_archived = not self.include_archived
+            self._set_toast("已显示归档对话" if self.include_archived else "已隐藏归档对话", 2.0)
+            self._async_fetch_list()
+        elif action == "open_palette":
+            chosen = run_picker_modal(stdscr, "快捷命令面板（支持鼠标点击或键盘选择）", SLASH_OPTIONS)
+            if chosen:
+                execute_command_or_send(self, stdscr, chosen)
         elif action == "open_question":
             action_question(self, stdscr)
         elif action == "load_older":
@@ -683,6 +713,15 @@ class AgydTUI:
             if ev == "CTRL_ENTER":
                 self._submit_input(stdscr, force_immediate=True)
                 return
+            if ev == "ALT_UP":
+                self.pin_bottom = False
+                self.chat_scroll = max(0, self.chat_scroll - 5)
+                return
+            if ev == "ALT_DOWN":
+                self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 5)
+                if self.chat_scroll >= self.chat_max_scroll:
+                    self.pin_bottom = True
+                return
             if ev.startswith("PASTE:"):
                 self.focus = "input"
                 self.input_buf.insert_text(ev[6:])
@@ -729,6 +768,14 @@ class AgydTUI:
         if key == "\x12":  # Ctrl-R Toggle global thought process & tool details
             self.show_thoughts = not self.show_thoughts
             self._set_toast("已展开全部思考过程" if self.show_thoughts else "已折叠思考过程", 2.0)
+            return
+        if key == "\x0b":  # Ctrl-K Toggle Turbo pass-through vs Terminal manual approval
+            action_toggle_approval_mode(self)
+            return
+        if key == curses.KEY_F1:  # F1 Command Palette
+            chosen = run_picker_modal(stdscr, "快捷命令面板（支持鼠标点击或键盘选择）", SLASH_OPTIONS)
+            if chosen:
+                execute_command_or_send(self, stdscr, chosen)
             return
         if key in ("\x19", curses.KEY_F2):  # Ctrl-Y / F2 Approval or Question modal
             if self.pending_approvals:

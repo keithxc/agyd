@@ -10,6 +10,29 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_PROJECTS_DIR = Path.home() / ".gemini" / "config" / "projects"
+DEFAULT_DESKTOP_CONFIG = Path.home() / ".gemini" / "config" / "config.json"
+
+DESKTOP_PERMISSION_PRESETS: dict[str, tuple[str, str]] = {
+    "AGENT_PERMISSION_PRESET_TURBO": ("⚡ Turbo", "免确认：自动执行命令与读写文件"),
+    "AGENT_PERMISSION_PRESET_AUTO": ("✦ Auto", "沙盒自动：沙盒内自动，外部智能判断"),
+    "AGENT_PERMISSION_PRESET_REQUEST_REVIEW": ("🔒 Review", "严格审阅：沙盒外操作均需确认"),
+}
+
+
+def read_desktop_permission_preset(config_path: Path | None = None) -> str:
+    """Read Antigravity Desktop global permissionPreset (read-only) from ~/.gemini/config/config.json."""
+    path = config_path or DEFAULT_DESKTOP_CONFIG
+    try:
+        if path.is_file():
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            us = obj.get("userSettings") if isinstance(obj, dict) else None
+            if isinstance(us, dict):
+                val = str(us.get("permissionPreset") or "").strip()
+                if val in DESKTOP_PERMISSION_PRESETS:
+                    return val
+    except Exception:
+        pass
+    return "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
 
 PINNED_GROUP_ID = "__pinned__"
 OTHER_GROUP_ID = "__other__"

@@ -60,26 +60,39 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     _safe_addstr(stdscr, 0, 0, " " * w, curses.color_pair(P_STATUS_MID))
     _safe_addstr(stdscr, 0, 1, conn_dot, conn_attr)
 
-    apr_mode_lbl = "审批:终端" if app.mobile_approval_enabled else "审批:桌面"
-    thought_lbl = "思考:开" if app.show_thoughts else "思考:关"
-    top_pills = [
+    if app.approval_intercept:
+        perm_lbl, perm_pair = "🛡需审批", P_AMBER
+    else:
+        perm_lbl, perm_pair = app.desktop_preset_short or "⚡Turbo", P_GREEN
+    thought_lbl = "思考:开" if app.show_thoughts else "思考"
+    # Ordered by priority: highest priority pills stay visible even on narrow terminals!
+    all_pills = [
+        (perm_lbl, "toggle_approval_mode", perm_pair),
         ("+项目", "add_project", P_FOLDER),
         ("+对话", "new_conv", P_CYAN),
         ("Diff", "diff", P_ACCENT),
         ("文档", "artifacts", P_ACCENT),
         ("模型", "model", P_ACCENT),
         (thought_lbl, "toggle_thoughts", P_PURPLE if app.show_thoughts else P_MUTED),
-        (apr_mode_lbl, "toggle_approval_mode", P_AMBER if app.mobile_approval_enabled else P_MUTED),
         ("主题", "theme", P_PURPLE),
+        ("⌘", "open_palette", P_CYAN),
     ]
-    pills_w = sum(display_width(f"[{lbl}] ") for lbl, _, _ in top_pills) + 1
+    visible_pills: list[tuple[str, str, int]] = []
+    pills_w = 1
+    max_pills_budget = max(0, w - 22)
+    for pill_item in all_pills:
+        pw = display_width(f"[{pill_item[0]}] ")
+        if pills_w + pw <= max_pills_budget:
+            visible_pills.append(pill_item)
+            pills_w += pw
+
     left_max = max(12, w - pills_w - 4)
     left_txt = truncate_width(f"{ws_part} {title}", left_max)
     _safe_addstr(stdscr, 0, 3, left_txt, curses.color_pair(P_STATUS_MID) | curses.A_BOLD)
 
-    if w >= pills_w + 18:
+    if visible_pills:
         px = w - pills_w
-        for lbl, act, pair in top_pills:
+        for lbl, act, pair in visible_pills:
             pill = f"[{lbl}]"
             pw = display_width(pill)
             _safe_addstr(stdscr, 0, px, pill, curses.color_pair(pair) | curses.A_BOLD)
@@ -123,23 +136,34 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         for ry in range(body_top, body_bot):
             _safe_addstr(stdscr, ry, sidebar_w, "│", curses.color_pair(sep_pair))
 
-        # Sidebar header with clickable [+项目] and [↻]
-        hdr_title = " ◈ 项目与会话" + (" [含归档]" if app.include_archived else "")
+        # Sidebar header with clickable [+项目], [归], [↻]
+        hdr_title = " ◈ 项目"
         btn_add = "[+项目]"
+        btn_arc = "[归]" if app.include_archived else "[档]"
         btn_ref = "[↻]"
-        right_btns_w = display_width(btn_add) + 1 + display_width(btn_ref) + 1
+        right_btns_w = display_width(btn_add) + display_width(btn_arc) + display_width(btn_ref) + 3
         _safe_addstr(
             stdscr,
             body_top,
             0,
-            truncate_width(hdr_title, max(6, sidebar_w - right_btns_w - 1)),
+            truncate_width(hdr_title, max(5, sidebar_w - right_btns_w - 1)),
             curses.color_pair(P_FOLDER if app.focus == "sidebar" else P_CYAN) | curses.A_BOLD,
         )
         bx_ref = sidebar_w - display_width(btn_ref) - 1
-        bx_add = bx_ref - display_width(btn_add) - 1
-        if bx_add > 6:
+        bx_arc = bx_ref - display_width(btn_arc) - 1
+        bx_add = bx_arc - display_width(btn_add) - 1
+        if bx_add > 4:
             _safe_addstr(stdscr, body_top, bx_add, btn_add, curses.color_pair(P_GREEN) | curses.A_BOLD)
             _add_hit(app, body_top, bx_add, bx_add + display_width(btn_add) - 1, "add_project", None)
+        if bx_arc > 4:
+            _safe_addstr(
+                stdscr,
+                body_top,
+                bx_arc,
+                btn_arc,
+                curses.color_pair(P_AMBER if app.include_archived else P_MUTED) | (curses.A_BOLD if app.include_archived else 0),
+            )
+            _add_hit(app, body_top, bx_arc, bx_arc + display_width(btn_arc) - 1, "toggle_archived", None)
         if bx_ref > 4:
             _safe_addstr(stdscr, body_top, bx_ref, btn_ref, curses.color_pair(P_MUTED))
             _add_hit(app, body_top, bx_ref, bx_ref + display_width(btn_ref) - 1, "refresh_list", None)
@@ -437,12 +461,18 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     send_w = display_width(send_btn)
 
     _safe_addstr(stdscr, dock_y, 0, "─" * w, curses.color_pair(border_pair))
+    model_pill = f"[{model_tag}]"
+    _safe_addstr(stdscr, dock_y, 0, "── ", curses.color_pair(border_pair))
+    _safe_addstr(stdscr, dock_y, 3, model_pill, curses.color_pair(P_CYAN) | curses.A_BOLD)
+    _add_hit(app, dock_y, 3, 3 + display_width(model_pill) - 1, "model", None)
+    hint_x = 3 + display_width(model_pill)
+    rest_hdr = f"{ln_tag}{run_hint} "
     _safe_addstr(
         stdscr,
         dock_y,
-        0,
-        truncate_width(in_hdr, max(10, w - send_w - 3)),
-        curses.color_pair(P_CYAN if app.focus == "input" else P_MUTED) | curses.A_BOLD,
+        hint_x,
+        truncate_width(rest_hdr, max(0, w - hint_x - send_w - 2)),
+        curses.color_pair(P_MUTED),
     )
     sb_x = max(1, w - send_w - 1)
     _safe_addstr(stdscr, dock_y, sb_x, send_btn, curses.color_pair(send_pair) | curses.A_BOLD)
@@ -482,9 +512,10 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
 
     x_pos = 0
     _safe_addstr(stdscr, bar_y, x_pos, mode_lbl, curses.color_pair(mode_pair) | curses.A_BOLD)
+    _add_hit(app, bar_y, x_pos, x_pos + display_width(mode_lbl) - 1, "open_palette", None)
     x_pos += display_width(mode_lbl)
 
-    # Section B: workspace & git diff summary (mirrors Neovim lualine git branch/diff)
+    # Section B: workspace & git diff summary (mirrors Neovim lualine git branch/diff — clickable!)
     git_sum = app.detail.get("git_summary") if isinstance(app.detail, dict) else None
     sec_b = ""
     if isinstance(git_sum, dict) and git_sum.get("branch"):
@@ -496,6 +527,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         sec_b = f" ◈ {ws_lbl} "
     if sec_b and x_pos + display_width(sec_b) < w - 24:
         _safe_addstr(stdscr, bar_y, x_pos, sec_b, curses.color_pair(P_STATUS_SUB) | curses.A_BOLD)
+        _add_hit(app, bar_y, x_pos, x_pos + display_width(sec_b) - 1, "diff", None)
         x_pos += display_width(sec_b)
 
     right_pill = f" {app.theme_name} │ v{__version__} "
@@ -506,7 +538,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     mid_msg = (
         f" {app.toast}"
         if has_toast
-        else " Tab切栏 · ^B隐侧栏 · ^P添项目 · ^N新对话 · ^J换行 · ^G立即发 · ^Q退"
+        else " ^K切Turbo/审批 · ^T任务 · ^R思考 · ^P添项目 · ^N新对话 · ^J换行 · ^G立即发 · F1命令"
     )
     mid_max = max(0, w - x_pos - right_w - 2)
     if mid_max > 4:
