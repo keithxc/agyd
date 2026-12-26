@@ -5,6 +5,7 @@ from __future__ import annotations
 import unicodedata
 from typing import Any
 
+from .i18n import tr
 from .markdown import ImageRenderer, RichLine, Span, render_blocks_rich
 
 
@@ -82,9 +83,9 @@ def format_question_answers(
             picked.append(custom)
         if not picked:
             continue
-        joined = "；".join(picked)
+        joined = tr("fmt.choice_sep").join(picked)
         if len(questions) == 1:
-            lines.append(f"我选择：{joined}")
+            lines.append(tr("fmt.i_choose", joined=joined))
         else:
             lines.append(f"{idx + 1}. {q.get('question', '')} -> {joined}")
     return "\n".join(lines)
@@ -141,12 +142,13 @@ def render_chat_rows(
         arrow = "▾" if is_open else "▸"
         parts: list[str] = []
         if thinking:
-            parts.append("思考过程")
+            parts.append(tr("fmt.thinking"))
         if tool_cnt > 0:
-            t_str = f"{tool_cnt} 次工具" + (f" ({', '.join(tools[:4])})" if tools else "")
+            t_lbl = tr("fmt.tool_calls_one") if tool_cnt == 1 else tr("fmt.tool_calls", count=tool_cnt)
+            t_str = t_lbl + (f" ({', '.join(tools[:4])})" if tools else "")
             parts.append(t_str)
-        label = " · ".join(parts) if parts else "处理中"
-        hint = " [点击收起]" if is_open else " [点击展开 / ^R]"
+        label = " · ".join(parts) if parts else tr("fmt.processing")
+        hint = tr("fmt.click_collapse") if is_open else tr("fmt.click_expand")
         tag = f"thought_toggle:{msg_key}"
         _emit_flat(tag, truncate_width(f"  {arrow} {title_prefix}{label}{hint}", inner_w))
         if is_open:
@@ -159,7 +161,7 @@ def render_chat_rows(
                 for wl in wrap_cjk(thinking[:2400], max(10, inner_w - 6)):
                     _emit_flat("thought_body", "    │ " + wl)
             if live and not tool_details and not thinking:
-                _emit_flat("thought_body", "    │ 正在思考…")
+                _emit_flat("thought_body", tr("fmt.thinking_live"))
 
     for idx_m, msg in enumerate(messages):
         role = str(msg.get("role") or "")
@@ -172,7 +174,8 @@ def render_chat_rows(
             thinking = str(msg.get("thinking") or "").strip()
             arts = msg.get("artifacts") or []
             if tool_cnt > 0 or thinking:
-                tlabel = str(msg.get("time_label") or "进行中")
+                live_lbl = tr("fmt.in_progress")
+                tlabel = str(msg.get("time_label") or live_lbl)
                 _emit_thought_block(
                     msg_key,
                     title_prefix=f"💭 {tlabel} · ",
@@ -180,12 +183,12 @@ def render_chat_rows(
                     tool_cnt=tool_cnt,
                     tool_details=tool_details,
                     thinking=thinking,
-                    live=(tlabel == "进行中"),
+                    live=(tlabel in (live_lbl, "进行中", "進行中", "Running")),
                 )
             for art in arts:
                 fname = str(art.get("filename") or "artifact.md")
                 req_fb = bool(art.get("request_feedback"))
-                badge = " [待批准 · 点此或 ^A]" if req_fb else " [点此或 ^A 预览]"
+                badge = tr("fmt.art_pending") if req_fb else tr("fmt.art_preview")
                 _emit_flat("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w))
             continue
         date_lbl = str(msg.get("date_label") or "")
@@ -198,10 +201,10 @@ def render_chat_rows(
         if role == "user":
             u_text = str(msg.get("text") or "")
             ukey = f"user:{step_id}:{idx_m}"
-            hdr = f"▸ 你  {tlabel}".strip()
+            hdr = f"▸ {tr('fmt.you')}  {tlabel}".strip()
             if copy_targets is not None and u_text.strip():
-                copy_targets[ukey] = ("我的消息", u_text)
-                _emit_flat(f"copy_user:{ukey}", f"{hdr}  [复制]")
+                copy_targets[ukey] = (tr("fmt.my_msg"), u_text)
+                _emit_flat(f"copy_user:{ukey}", f"{hdr}  {tr('fmt.btn_copy')}")
             else:
                 _emit_flat("user_hdr", hdr)
             for wl in wrap_cjk(u_text, max(10, inner_w - 2)):
@@ -211,11 +214,12 @@ def render_chat_rows(
 
         if role == "error":
             code = msg.get("error_code")
-            hdr = f"✖ 执行出错 ({code})  {tlabel}" if code else f"✖ 执行出错  {tlabel}"
+            err_hdr = tr("fmt.err_hdr")
+            hdr = f"{err_hdr} ({code})  {tlabel}" if code else f"{err_hdr}  {tlabel}"
             _emit_flat("error", hdr)
-            for wl in wrap_cjk(str(msg.get("text") or "未知错误"), max(10, inner_w - 2)):
+            for wl in wrap_cjk(str(msg.get("text") or tr("fmt.unknown_err")), max(10, inner_w - 2)):
                 _emit_flat("error", "  " + wl)
-            _emit_flat("muted", "  [输入 /retry 重试上一条]")
+            _emit_flat("muted", tr("fmt.retry_hint"))
             _emit_flat("body", "")
             continue
 
@@ -230,8 +234,8 @@ def render_chat_rows(
         blocks = msg.get("blocks") or []
         akey = f"agy:{step_id}:{idx_m}"
         if copy_targets is not None and text.strip():
-            copy_targets[akey] = ("AGY 回复", text)
-            _emit_flat(f"copy_agy:{akey}", " ".join(hdr_bits) + "  [复制]")
+            copy_targets[akey] = (tr("fmt.agy_reply"), text)
+            _emit_flat(f"copy_agy:{akey}", " ".join(hdr_bits) + f"  {tr('fmt.btn_copy')}")
         else:
             _emit_flat("agy_hdr", " ".join(hdr_bits))
 
@@ -265,7 +269,7 @@ def render_chat_rows(
         for art in msg.get("artifacts") or []:
             fname = str(art.get("filename") or "artifact.md")
             req_fb = bool(art.get("request_feedback"))
-            badge = " [待批准 · 点此或 ^A]" if req_fb else " [点此或 ^A 预览]"
+            badge = tr("fmt.art_pending") if req_fb else tr("fmt.art_preview")
             _emit_flat("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w))
             if art.get("summary"):
                 _emit_flat("muted", truncate_width(f"     {art['summary']}", inner_w))
@@ -274,7 +278,7 @@ def render_chat_rows(
         if isinstance(ask, dict) and ask.get("questions"):
             answered = bool(ask.get("answered"))
             tag = "muted" if answered else "ask_card"
-            label = "✓ 已回复选择" if answered else "❓ AGY 等待你选择 · 点此或按 ^Y / /ask 弹窗选择"
+            label = tr("fmt.ask_answered") if answered else tr("fmt.ask_pending")
             _emit_flat(tag, truncate_width(f"  {label}", inner_w))
             for qi, q in enumerate(ask["questions"], start=1):
                 _emit_flat(tag, truncate_width(f"     {qi}. {q.get('question', '')}", inner_w))

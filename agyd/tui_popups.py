@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .formatters import char_width, display_width, format_question_answers, truncate_width, wrap_cjk
+from .i18n import tr
 from .markdown import ImageRenderer, render_markdown_document
 from .theme import (
     P_ACCENT,
@@ -223,11 +224,11 @@ def _make_modal(
 
 
 def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: str = "") -> str | None:
-    """Single-line UTF-8/CJK text prompt modal with keyboard + clickable [✓ 确认] / [✕ 取消] buttons."""
+    """Single-line UTF-8/CJK text prompt modal with keyboard + clickable OK / Cancel buttons."""
     buf = list(initial)
     cursor = len(buf)
     while True:
-        win, my, mx = _make_modal(stdscr, 0.34, 0.74, title, "Enter/点确认 · Ctrl-U 清空 · Esc/点取消", min_h=11)
+        win, my, mx = _make_modal(stdscr, 0.34, 0.74, title, tr("pop.prompt_footer"), min_h=11)
         mh, mw = win.getmaxyx()
         _safe_addstr(win, 2, 2, subtitle, curses.color_pair(P_MUTED))
         field_w = max(12, mw - 6)
@@ -260,7 +261,7 @@ def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: 
         _safe_addstr(win, 6, 2, "╰" + "─" * (field_w + 1) + "╯", curses.color_pair(P_ACCENT))
 
         btn_y = min(mh - 3, 8)
-        ok_lbl, cancel_lbl, clr_lbl = " ✓ 确认 (Enter) ", " ✕ 取消 (Esc) ", " 清空 (^U) "
+        ok_lbl, cancel_lbl, clr_lbl = tr("pop.ok"), tr("pop.cancel"), tr("pop.clear")
         ok_x = 2
         can_x = ok_x + display_width(ok_lbl) + 2
         clr_x = can_x + display_width(cancel_lbl) + 2
@@ -352,7 +353,7 @@ def run_picker_modal(
     scroll = 0
     curses.curs_set(0)
     while True:
-        win, my, mx = _make_modal(stdscr, 0.68, 0.70, title, "↑/↓ 或滚轮 · Enter/点击确认 · Esc 取消")
+        win, my, mx = _make_modal(stdscr, 0.68, 0.70, title, tr("pop.picker_footer"))
         mh, mw = win.getmaxyx()
         vis_h = max(3, mh - 4)
         if idx < scroll:
@@ -453,7 +454,7 @@ def run_dropdown_popover(
         win = curses.newwin(mh, mw, my, mx)
         win.keypad(True)
         win.erase()
-        draw_rounded_box(win, title, "↑↓/点击选择 · Esc关闭", border_pair=border_pair)
+        draw_rounded_box(win, title, tr("pop.drop_footer"), border_pair=border_pair)
 
         vis_h = max(1, mh - 2)
         if idx < scroll:
@@ -536,7 +537,7 @@ def run_approval_modal(
             # Auto-close cleanly if resolved externally (e.g. Desktop or companion client).
             live = next((a for a in app.pending_approvals if a.get("id") == apr_id), None)
             if live is None and apr_id:
-                app._set_toast("该审批已在桌面或手机端处理", 2.5)
+                app._set_toast(tr("pop.apr_ext_done"), 2.5)
                 return None
             if live is not None:
                 queue_total = len(app.pending_approvals)
@@ -546,23 +547,23 @@ def run_approval_modal(
 
         rem = max(0, base_expires - int(time.monotonic() - started_at)) if base_expires else 0
         q_tag = f" (1/{queue_total})" if queue_total > 1 else ""
-        title = f"⚠ AGY 请求确认{q_tag} · {tool_name}"
-        footer = "点按钮或按键: [y]允许  [a]本会话放行  [n]拒绝  [r]附原因  [Esc]稍后"
+        title = tr("pop.apr_title", q=q_tag, tool=tool_name)
+        footer = tr("pop.apr_footer")
         win, my, mx = _make_modal(stdscr, 0.62, 0.80, title, footer, border_pair=P_AMBER)
         win.timeout(250)
         mh, mw = win.getmaxyx()
 
         row = 2
         if rem > 0:
-            _safe_addstr(win, row, 2, f"⏱ 剩余等待时间：约 {rem}s", curses.color_pair(P_AMBER) | curses.A_BOLD)
+            _safe_addstr(win, row, 2, tr("pop.apr_rem", sec=rem), curses.color_pair(P_AMBER) | curses.A_BOLD)
             row += 1
-        for wl in wrap_cjk(f"操作摘要：{summary}", mw - 5):
+        for wl in wrap_cjk(tr("pop.apr_summary", summary=summary), mw - 5):
             if row < mh - 5:
                 _safe_addstr(win, row, 2, wl, curses.A_BOLD)
                 row += 1
         row += 1
         if preview and row < mh - 5:
-            _safe_addstr(win, row, 2, "详细参数 / 命令预览：", curses.color_pair(P_MUTED))
+            _safe_addstr(win, row, 2, tr("pop.apr_preview"), curses.color_pair(P_MUTED))
             row += 1
             for wl in wrap_cjk(preview, mw - 6):
                 if row < mh - 4:
@@ -572,10 +573,10 @@ def run_approval_modal(
         # Clickable button strip at bottom of modal
         btn_y = mh - 3
         buttons = [
-            ("allow", " ✓ 允许 (y) ", P_BTN_ALLOW),
-            ("always", " ✓ 同类放行 (a) ", P_BTN_ALWAYS),
-            ("deny", " ✕ 拒绝 (n) ", P_BTN_DENY),
-            ("reason", " ✎ 附原因 (r) ", P_BTN_WARN),
+            ("allow", tr("ui.apr.btn_allow"), P_BTN_ALLOW),
+            ("always", tr("ui.apr.btn_always"), P_BTN_ALWAYS),
+            ("deny", tr("ui.apr.btn_deny"), P_BTN_DENY),
+            ("reason", tr("ui.apr.btn_reason"), P_BTN_WARN),
         ]
         btn_zones: list[tuple[int, int, str]] = []
         bx = 2
@@ -608,7 +609,7 @@ def run_approval_modal(
                             if bid == "deny":
                                 return ("deny", "", False)
                             if bid == "reason":
-                                reason = run_prompt_modal(stdscr, "拒绝执行原因", f"说明为何拒绝 {tool_name}：")
+                                reason = run_prompt_modal(stdscr, tr("act.deny_title"), tr("act.deny_sub", tool=tool_name))
                                 if reason is not None:
                                     return ("deny", reason, False)
             continue
@@ -625,7 +626,7 @@ def run_approval_modal(
         if key in ("n", "N"):
             return ("deny", "", False)
         if key in ("r", "R"):
-            reason = run_prompt_modal(stdscr, "拒绝执行原因", f"说明为何拒绝 {tool_name}：")
+            reason = run_prompt_modal(stdscr, tr("act.deny_title"), tr("act.deny_sub", tool=tool_name))
             if reason is not None:
                 return ("deny", reason, False)
 
@@ -653,18 +654,18 @@ def run_folder_project_modal(stdscr: curses.window, start_dir: Path | None = Non
             pass
 
         entries: list[tuple[str, str, Path | None]] = [
-            ("select_cur", f"✓ 添加当前文件夹为 Project：{cur_dir.name} ({cur_dir})", cur_dir),
-            ("manual", "+ 手动输入路径 / 新建文件夹…", None),
+            ("select_cur", tr("pop.folder.select_cur", name=cur_dir.name, path=cur_dir), cur_dir),
+            ("manual", tr("pop.folder.manual"), None),
         ]
         if cur_dir.parent != cur_dir:
-            entries.append(("up", "↰ .. (返回上级目录)", cur_dir.parent))
+            entries.append(("up", tr("pop.folder.up"), cur_dir.parent))
         for sd in subdirs:
             git_mark = " [git]" if (sd / ".git").exists() else ""
             entries.append(("dir", f"▸ {sd.name}/{git_mark}", sd))
 
         idx = max(0, min(idx, len(entries) - 1))
-        title = f"◈ 添加文件夹为 Project · {cur_dir}"
-        footer = "Enter/点击进入或添加 · Space 直接选定高亮目录 · [n]输入/新建路径 · Esc 取消"
+        title = tr("pop.folder.title", path=cur_dir)
+        footer = tr("pop.folder.footer")
         win, my, mx = _make_modal(stdscr, 0.76, 0.80, title, footer, border_pair=P_FOLDER)
         mh, mw = win.getmaxyx()
         vis_h = max(4, mh - 4)
@@ -737,7 +738,7 @@ def run_folder_project_modal(stdscr: curses.window, start_dir: Path | None = Non
             elif key == " ":
                 kind, _, target = entries[idx]
                 if kind in ("dir", "select_cur") and target is not None:
-                    pname = run_prompt_modal(stdscr, "确认 Project 名称", f"文件夹：{target}", target.name)
+                    pname = run_prompt_modal(stdscr, tr("pop.folder.confirm_name"), tr("pop.folder.dir_label", path=target), target.name)
                     if pname is not None:
                         return (str(target), pname or target.name, False)
                 continue
@@ -758,14 +759,14 @@ def run_folder_project_modal(stdscr: curses.window, start_dir: Path | None = Non
             idx = 0
             scroll = 0
         elif kind == "select_cur" and target is not None:
-            pname = run_prompt_modal(stdscr, "确认 Project 名称", f"文件夹：{target}", target.name)
+            pname = run_prompt_modal(stdscr, tr("pop.folder.confirm_name"), tr("pop.folder.dir_label", path=target), target.name)
             if pname is not None:
                 return (str(target), pname or target.name, False)
         elif kind == "manual":
             raw_path = run_prompt_modal(
                 stdscr,
-                "添加文件夹 / 新建文件夹为 Project",
-                "输入文件夹路径（支持 ~，若目录不存在将自动新建）：",
+                tr("pop.folder.new_title"),
+                tr("pop.folder.new_sub"),
                 str(cur_dir) + "/",
             )
             if not raw_path:
@@ -774,8 +775,8 @@ def run_folder_project_modal(stdscr: curses.window, start_dir: Path | None = Non
             create_dir = not p.exists()
             pname = run_prompt_modal(
                 stdscr,
-                "Project 名称",
-                f"路径：{p}" + ("（将新建该文件夹）" if create_dir else ""),
+                tr("pop.folder.name_title"),
+                tr("pop.folder.path_sub", path=p, extra=tr("pop.folder.will_create") if create_dir else ""),
                 p.name,
             )
             if pname is not None:
@@ -800,8 +801,8 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
         total_rows = len(opts) + 1
         opt_idx = min(opt_idx, total_rows - 1)
 
-        title = f"❓ AGY 选择 ({q_idx + 1}/{len(questions)})" + (" [多选]" if multi else " [单选]")
-        footer = "↑/↓/点击 勾选 · [s]提交全部 · [←/→]切题 · Esc取消"
+        title = tr("pop.ask.title", cur=q_idx + 1, total=len(questions), mode=tr("pop.ask.multi") if multi else tr("pop.ask.single"))
+        footer = tr("pop.ask.footer")
         win, my, mx = _make_modal(stdscr, 0.74, 0.80, title, footer, border_pair=P_CYAN)
         mh, mw = win.getmaxyx()
 
@@ -827,7 +828,7 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
             row += 1
 
         custom_val = custom_inputs.get(q_idx, "")
-        other_lbl = f" [✎] 其他自定义：{custom_val or '(按 Enter 或点击输入)'}"
+        other_lbl = tr("pop.ask.other", val=custom_val or tr("pop.ask.other_hint"))
         other_attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if opt_idx == len(opts) else curses.color_pair(P_MUTED)
         if row < mh - 4:
             _safe_addstr(win, row, 2, other_lbl + " " * max(0, mw - 5 - display_width(other_lbl)), other_attr)
@@ -835,12 +836,12 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
         q_btn_y = mh - 3
         q_btns: list[tuple[int, int, str]] = []
         qbx = 2
-        q_btn_defs = [("submit", " ✓ 提交答案 (s) ", P_BTN_ALLOW)]
+        q_btn_defs = [("submit", tr("pop.ask.submit"), P_BTN_ALLOW)]
         if q_idx > 0:
-            q_btn_defs.append(("prev", " ← 上一题 ", P_BTN_ALWAYS))
+            q_btn_defs.append(("prev", tr("pop.ask.prev"), P_BTN_ALWAYS))
         if q_idx + 1 < len(questions):
-            q_btn_defs.append(("next", " 下一题 → ", P_BTN_ALWAYS))
-        q_btn_defs.append(("cancel", " ✕ 取消 (Esc) ", P_BTN_DENY))
+            q_btn_defs.append(("next", tr("pop.ask.next"), P_BTN_ALWAYS))
+        q_btn_defs.append(("cancel", tr("pop.cancel"), P_BTN_DENY))
         for qbid, qblbl, qbpair in q_btn_defs:
             qbw = display_width(qblbl)
             if qbx + qbw < mw - 2:
@@ -915,7 +916,7 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
                     return format_question_answers(questions, selections, custom_inputs)
         elif key in (" ", "\n", "\r", curses.KEY_ENTER):
             if opt_idx == len(opts):
-                val = run_prompt_modal(stdscr, "自定义回答", str(q.get("question") or ""), custom_val)
+                val = run_prompt_modal(stdscr, tr("pop.ask.custom_title"), str(q.get("question") or ""), custom_val)
                 if val is not None:
                     custom_inputs[q_idx] = val
             else:
@@ -964,7 +965,7 @@ def run_image_modal(stdscr: curses.window, title: str, grid: Any) -> None:
             0.88,
             0.90,
             f"🖼 {title}{dim_s}",
-            "Esc / q / 任意键或点击 [✕] 关闭",
+            tr("pop.img.footer"),
             border_pair=P_CYAN,
         )
         mh, mw = win.getmaxyx()
@@ -1007,7 +1008,7 @@ def run_artifact_modal(
     curses.curs_set(0)
     scroll = 0
     while True:
-        footer = "[p]批准执行(Proceed) · [c]提修改意见 · 滚轮/↑↓翻页 · Esc关闭" if request_feedback else "滚轮/↑↓/PgUp/PgDn 翻页 · Esc 关闭"
+        footer = tr("pop.art.footer_fb") if request_feedback else tr("pop.art.footer")
         win, my, mx = _make_modal(stdscr, 0.84, 0.88, f"📄 {filename}", footer, border_pair=P_CYAN)
         mh, mw = win.getmaxyx()
         rich_lines = render_markdown_document(content, max(16, mw - 5), image_renderer=image_renderer)
@@ -1026,7 +1027,7 @@ def run_artifact_modal(
         btn_zones: list[tuple[int, int, str]] = []
         if request_feedback:
             bx = 2
-            for bid, blbl, bpair in [("proceed", " ✓ 批准执行 Proceed (p) ", P_BTN_ALLOW), ("changes", " ✎ 提修改意见 (c) ", P_BTN_WARN)]:
+            for bid, blbl, bpair in [("proceed", tr("pop.art.proceed"), P_BTN_ALLOW), ("changes", tr("pop.art.changes"), P_BTN_WARN)]:
                 bw = display_width(blbl)
                 _safe_addstr(win, btn_y, bx, blbl, curses.color_pair(bpair) | curses.A_BOLD)
                 btn_zones.append((bx, bx + bw - 1, bid))
@@ -1085,11 +1086,11 @@ def run_diff_modal(stdscr: curses.window, diff_data: dict[str, Any]) -> None:
             rows.append((str(dl.get("kind") or "ctx"), str(dl.get("text") or "")))
         rows.append(("ctx", ""))
     if not diff_data.get("available"):
-        rows = [("muted", "该会话当前无 Git 改动可预览。")]
+        rows = [("muted", tr("pop.diff.empty"))]
 
     scroll = 0
     while True:
-        win, my, mx = _make_modal(stdscr, 0.86, 0.90, "Git Diff Review", "滚轮/↑↓/PgUp/PgDn 滚动 · Esc/q/点[✕] 关闭", border_pair=P_ACCENT)
+        win, my, mx = _make_modal(stdscr, 0.86, 0.90, "Git Diff Review", tr("pop.diff.footer"), border_pair=P_ACCENT)
         mh, mw = win.getmaxyx()
         vis_h = max(4, mh - 4)
         max_scroll = max(0, len(rows) - vis_h)

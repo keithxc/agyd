@@ -10,6 +10,7 @@ from . import __version__
 from .client import AgydAPIError, AgydClient
 from .config import load_config, save_config
 from .formatters import truncate_width
+from .i18n import SUPPORTED_LANGS, get_lang, set_lang, tr
 from .repl import run_inline_repl
 from .tui import AgydTUI
 
@@ -19,13 +20,13 @@ def _resolve_target_conv(client: AgydClient, target: str) -> str:
     convs: list[dict[str, Any]] = listed.get("conversations") or []
     if not target:
         if not convs:
-            raise AgydAPIError("Antigravity Desktop 当前没有会话，可用 `agyd new \"...\"` 新建")
+            raise AgydAPIError(tr("cli.no_convs"))
         return str(convs[0]["id"])
     if target.isdigit():
         idx = int(target) - 1
         if 0 <= idx < len(convs):
             return str(convs[idx]["id"])
-        raise AgydAPIError(f"序号 {target} 超出范围 (1..{len(convs)})")
+        raise AgydAPIError(tr("cli.idx_out_of_range", target=target, total=len(convs)))
     for c in convs:
         cid = str(c.get("id") or "")
         if cid == target or cid.startswith(target):
@@ -37,8 +38,8 @@ def _cmd_ls(client: AgydClient, *, include_archived: bool) -> int:
     data = client.list_conversations(limit=35, include_archived=include_archived)
     bridge = data.get("bridge") or {}
     convs = data.get("conversations") or []
-    state_dot = "● 已直连 Desktop" if bridge.get("can_send") else "○ 未连通 Sidecar"
-    print(f"AGY Hub: {client.config.base_url}  [{state_dot}]  共 {len(convs)} 条对话\n")
+    state_dot = tr("cli.state_connected") if bridge.get("can_send") else tr("cli.state_disconnected")
+    print(tr("cli.ls_header", url=client.config.base_url, state=state_dot, count=len(convs)))
     for idx, c in enumerate(convs, start=1):
         apr = int(c.get("pending_approval_count") or 0)
         mark = "⚠" if apr > 0 else ("●" if c.get("is_running") else ("★" if c.get("pinned") else " "))
@@ -69,7 +70,7 @@ def _cmd_diff(client: AgydClient, target: str, scope: str) -> int:
     cid = _resolve_target_conv(client, target)
     diff = client.get_diff(cid, scope=scope)
     if not diff.get("available"):
-        print("该会话暂无可预览的 Git 改动。")
+        print(tr("cli.no_diff"))
         return 0
     print(f"{diff.get('repo_name')} ({diff.get('branch')}) · {diff.get('files_changed')} files  +{diff.get('insertions')} -{diff.get('deletions')}\n")
     for f in diff.get("file_diffs") or []:
@@ -96,6 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"agyd {__version__}")
     p.add_argument("--url", help="Override AGY Desktop Hub URL (e.g. http://127.0.0.1:8780)")
     p.add_argument("--token", help="Override Hub API token")
+    p.add_argument("--lang", choices=list(SUPPORTED_LANGS), help="UI language (default: en)")
     p.add_argument("--plain", action="store_true", help="Use inline REPL instead of full-screen curses TUI")
 
     sub = p.add_subparsers(dest="cmd")
@@ -125,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--set-token", default=None, help="Persist Hub API token")
     p_cfg.add_argument("--set-model", default=None, help="Persist default model ID")
     p_cfg.add_argument("--set-theme", default=None, help="Persist Neovim theme preset (e.g. tokyonight-night)")
+    p_cfg.add_argument("--set-lang", default=None, choices=list(SUPPORTED_LANGS), help="Persist UI language (en, zh-TW, zh-CN)")
 
     p_proj = sub.add_parser("add-project", help="Register a folder as an Antigravity Desktop Project")
     p_proj.add_argument("path", help="Folder path to register as a project")
@@ -138,22 +141,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "config":
-        if args.set_url is not None or args.set_token is not None or args.set_model is not None or args.set_theme is not None:
+        if args.set_url is not None or args.set_token is not None or args.set_model is not None or args.set_theme is not None or args.set_lang is not None:
             saved = save_config(
                 hub_url=args.set_url,
                 api_token=args.set_token,
                 default_model=args.set_model,
                 theme=args.set_theme,
+                lang=args.set_lang,
             )
-            print(f"已保存配置 -> {saved.config_path}")
-        cfg = load_config(hub_url=args.url, api_token=args.token)
+            set_lang(args.lang or saved.lang)
+            print(tr("cli.config_saved", path=saved.config_path))
+        cfg = load_config(hub_url=args.url, api_token=args.token, lang=args.lang)
+        set_lang(cfg.lang)
         print(f"Hub URL : {cfg.base_url}")
         print(f"Token   : {'<set>' if cfg.api_token else '<empty>'}")
         print(f"Model   : {cfg.default_model or '<default>'}")
         print(f"Theme   : {cfg.theme or '<auto from Neovim>'}")
+        print(f"Lang    : {cfg.lang or get_lang()}")
         return 0
 
-    cfg = load_config(hub_url=args.url, api_token=args.token)
+    cfg = load_config(hub_url=args.url, api_token=args.token, lang=args.lang)
+    set_lang(cfg.lang)
     client = AgydClient(cfg)
 
     try:
@@ -166,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "add-project":
             res = client.create_project(args.path, name=args.name, create_dir=bool(args.mkdir))
             proj = res.get("project") or {}
-            status = "已创建 Project" if res.get("created") else "Project 已存在"
+            status = tr("cli.proj_created") if res.get("created") else tr("cli.proj_exists")
             print(f"{status}: {proj.get('name')} ({proj.get('id')}) -> {proj.get('workspace_path')}")
             return 0
         if args.cmd == "chat":
@@ -185,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
                         break
             res = client.create_conversation(prompt_text, project_id=proj_id, model=args.model or cfg.default_model)
             cid = str(res.get("conversation_id") or "")
-            print(f"已创建 Antigravity Desktop 对话: {cid}")
+            print(tr("cli.conv_created", cid=cid))
             if cid:
                 if args.tui and sys.stdout.isatty():
                     return AgydTUI(client, initial_conv_id=cid).run()

@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 
+from .i18n import tr
+
 # Keep OSC 52 payload safely under common terminal limits (~100 KB base64).
 MAX_OSC52_BYTES = 72 * 1024
 
@@ -29,7 +31,7 @@ def copy_to_clipboard(text: str) -> tuple[bool, str]:
     """
     payload = text or ""
     if not payload:
-        return False, "内容为空"
+        return False, tr("clip.empty")
 
     methods: list[str] = []
     # 1) Always emit OSC 52 to the controlling TTY so remote SSH clients (Windows Terminal / WSL / iTerm2) receive it.

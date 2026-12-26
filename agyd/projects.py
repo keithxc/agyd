@@ -10,13 +10,15 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .i18n import tr
+
 DEFAULT_PROJECTS_DIR = Path.home() / ".gemini" / "config" / "projects"
 DEFAULT_DESKTOP_CONFIG = Path.home() / ".gemini" / "config" / "config.json"
 
 DESKTOP_PERMISSION_PRESETS: dict[str, tuple[str, str]] = {
-    "AGENT_PERMISSION_PRESET_TURBO": ("Turbo", "免确认：自动执行命令与读写文件"),
-    "AGENT_PERMISSION_PRESET_AUTO": ("Auto", "沙盒自动：沙盒内自动，外部智能判断"),
-    "AGENT_PERMISSION_PRESET_REQUEST_REVIEW": ("Review", "严格审阅：沙盒外操作均需确认"),
+    "AGENT_PERMISSION_PRESET_TURBO": ("Turbo", "preset.turbo"),
+    "AGENT_PERMISSION_PRESET_AUTO": ("Auto", "preset.auto"),
+    "AGENT_PERMISSION_PRESET_REQUEST_REVIEW": ("Review", "preset.review"),
 }
 
 
@@ -177,13 +179,13 @@ def create_local_project(
     """Create or reuse an Antigravity Desktop project manifest for a local folder."""
     raw = (folder_path or "").strip()
     if not raw:
-        raise ValueError("文件夹路径不能为空")
+        raise ValueError(tr("proj.err_empty"))
     target = Path(raw).expanduser().resolve()
     if target.exists() and not target.is_dir():
-        raise ValueError(f"目标路径不是文件夹：{target}")
+        raise ValueError(tr("proj.err_not_dir", target=target))
     if not target.exists():
         if not create_dir:
-            raise ValueError(f"文件夹不存在：{target}")
+            raise ValueError(tr("proj.err_missing", target=target))
         target.mkdir(parents=True, exist_ok=True)
 
     root = projects_dir or DEFAULT_PROJECTS_DIR
@@ -312,7 +314,7 @@ def build_sidebar_rows(
                 "kind": "group",
                 "group_id": PINNED_GROUP_ID,
                 "project_id": "",
-                "label": "置顶任务",
+                "label": tr("group.pinned"),
                 "icon": "★",
                 "count": len(pinned_convs),
                 "collapsed": collapsed,
@@ -390,7 +392,7 @@ def build_sidebar_rows(
                 "kind": "group",
                 "group_id": AUTOMATIONS_GROUP_ID,
                 "project_id": "",
-                "label": "自动化",
+                "label": tr("group.automations"),
                 "icon": "⚙",
                 "count": len(auto_convs),
                 "collapsed": collapsed,
@@ -418,7 +420,7 @@ def build_sidebar_rows(
                 "kind": "group",
                 "group_id": OTHER_GROUP_ID,
                 "project_id": "outside-of-project",
-                "label": "其他",
+                "label": tr("group.other"),
                 "icon": "◌",
                 "count": len(other_convs),
                 "collapsed": collapsed,

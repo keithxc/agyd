@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from .client import AgydAPIError, AgydClient
 from .config import save_config
+from .i18n import set_lang, tr
 from .input_buf import MultiLineInput
 from .markdown import RichLine, Span
 from .media import ImagePreviewCache
@@ -28,7 +29,6 @@ from .projects import (
 )
 from .theme import apply_theme, detect_neovim_theme
 from .tui_actions import (
-    SLASH_OPTIONS,
     action_add_project,
     action_approval,
     action_approval_deny_with_reason,
@@ -48,6 +48,7 @@ from .tui_actions import (
     action_view_menu,
     execute_command_or_send,
     resolve_pending_approval,
+    slash_options,
 )
 from .tui_popups import read_term_event, run_image_modal, run_picker_modal
 from .tui_render import render_tui
@@ -75,6 +76,8 @@ def format_elapsed(seconds: float) -> str:
 class AgydTUI:
     def __init__(self, client: AgydClient, *, initial_conv_id: str = "") -> None:
         self.client = client
+        if getattr(client.config, "lang", ""):
+            set_lang(client.config.lang)
         self.initial_conv_id = initial_conv_id
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.bridge: dict[str, Any] = {}
@@ -106,7 +109,7 @@ class AgydTUI:
         self.approval_intercept = bool(client.config.approval_intercept)
         self.mobile_approval_enabled = self.approval_intercept
         preset_key = read_desktop_permission_preset() if self._is_loopback_hub() else "AGENT_PERMISSION_PRESET_TURBO"
-        self.desktop_preset_short = DESKTOP_PERMISSION_PRESETS.get(preset_key, ("⚡ Turbo", ""))[0]
+        self.desktop_preset_short = DESKTOP_PERMISSION_PRESETS.get(preset_key, ("Turbo", ""))[0]
         self.is_running = False
         self.active_tool = ""
         self.run_started_at: float = 0.0
@@ -246,11 +249,12 @@ class AgydTUI:
 
         if not loaded:
             self._async_load_image(raw)
-            txt = f"╭─ 🖼 {lbl_name} (正在加载终端预览…)"
-            return [("accent", txt, [("code_bar", "╭─ "), ("accent", f"🖼 {lbl_name}"), ("muted", " (正在加载终端预览…)")])]
+            load_s = tr("tui.img.loading")
+            txt = f"╭─ 🖼 {lbl_name}{load_s}"
+            return [("accent", txt, [("code_bar", "╭─ "), ("accent", f"🖼 {lbl_name}"), ("muted", load_s)])]
 
         if grid is None:
-            txt = f"[🖼 {lbl_name} — 无法加载预览]"
+            txt = tr("tui.img.failed", name=lbl_name)
             return [("muted", txt, [("muted", txt)])]
 
         dim_s = f" {grid.src_width}×{grid.src_height}"
@@ -259,7 +263,7 @@ class AgydTUI:
             ("code_bar", "╭─ "),
             ("accent", f"🖼 {lbl_name}"),
             ("muted", dim_s),
-            ("green", " [点击放大]"),
+            ("green", tr("tui.img.zoom")),
         ]
         out: list[RichLine] = [(tag, "".join(t for _, t in hdr_spans), hdr_spans)]
         for row_spans in grid.span_rows:
@@ -289,13 +293,13 @@ class AgydTUI:
             and now < float(self.completed_info.get("banner_until") or 0.0)
         )
         if self.pending_approvals:
-            prefix = "⚠ 待确认"
+            prefix = tr("tui.title.approval")
         elif self.is_running:
-            prefix = "◌ 运行中"
+            prefix = tr("tui.title.running")
         elif done_active:
-            prefix = "✖ 出错" if self.completed_info and self.completed_info.get("is_error") else "✓ 已完成"
+            prefix = tr("tui.title.err") if self.completed_info and self.completed_info.get("is_error") else tr("tui.title.done")
         elif self.unread_done_ids:
-            prefix = f"✓ 完成×{len(self.unread_done_ids)}"
+            prefix = tr("tui.title.done_n", count=len(self.unread_done_ids))
         else:
             prefix = "agyd"
         new_title = f"{prefix} · {title}" if (title and prefix != "agyd") else (f"agyd · {title}" if title else prefix)
@@ -332,11 +336,11 @@ class AgydTUI:
             "is_error": is_error,
         }
         self._ring_bell()
-        dur_part = f" (耗时 {elapsed_str})" if elapsed_str else ""
+        dur_part = f" ({tr('ui.chat.elapsed', dur=elapsed_str)})" if elapsed_str else ""
         if is_error:
-            self._set_toast(f"✖ AGY 执行中断/出错{dur_part}", 8.0)
+            self._set_toast(tr("tui.toast.err_done", dur=dur_part), 8.0)
         else:
-            self._set_toast(f"✓ AGY 回复已完成{dur_part} · 可继续输入", 8.0)
+            self._set_toast(tr("tui.toast.ok_done", dur=dur_part), 8.0)
 
     def _toggle_select_mode(self, enable: bool | None = None) -> None:
         """Toggle native terminal mouse drag-selection by releasing/restoring SGR 1006 + curses mouse."""
@@ -348,14 +352,14 @@ class AgydTUI:
                 sys.stdout.write(_MOUSE_OFF_SEQ)
                 sys.stdout.flush()
                 self.focus = "input"
-                self._set_toast("🖱 已进入自由拖选模式：直接鼠标拖选复制，按 F3 或 Esc 恢复点击模式", 5.0)
+                self._set_toast(tr("tui.toast.select_on"), 5.0)
             else:
                 curses.mousemask(curses.ALL_MOUSE_EVENTS)
                 if hasattr(curses, "mouseinterval"):
                     curses.mouseinterval(0)
                 sys.stdout.write(_MOUSE_ON_SEQ)
                 sys.stdout.flush()
-                self._set_toast("已恢复鼠标点击交互模式（按住 Shift+拖选 也可随时选中）", 3.0)
+                self._set_toast(tr("tui.toast.select_off"), 3.0)
         except Exception:
             pass
 
@@ -622,10 +626,10 @@ class AgydTUI:
             if next_cid:
                 self._prepare_conv_switch(next_cid)
                 self._async_open_conv(next_cid)
-                self._set_toast(f"{toast_prefix}，已切换至下一条对话", 2.5)
+                self._set_toast(tr("tui.toast.switched_next", prefix=toast_prefix), 2.5)
             else:
                 self._clear_active_conversation()
-                self._set_toast(f"{toast_prefix}（当前无其他会话）", 2.5)
+                self._set_toast(tr("tui.toast.no_other_conv", prefix=toast_prefix), 2.5)
         else:
             self._set_toast(toast_prefix, 2.0)
 
@@ -636,7 +640,7 @@ class AgydTUI:
         """Archive or unarchive a conversation with instant right-pane handoff and steady sidebar scroll."""
         cid = str(conv_id or "").strip()
         if not cid:
-            self._set_toast("当前没有可归档的对话")
+            self._set_toast(tr("tui.toast.no_archive"))
             return False
         try:
             self.client.update_conversation(cid, archived=archived)
@@ -645,7 +649,7 @@ class AgydTUI:
             return False
 
         if archived and not self.include_archived:
-            self._remove_conv_and_advance(cid, toast_prefix="已归档此对话")
+            self._remove_conv_and_advance(cid, toast_prefix=tr("tui.toast.archived"))
             return True
 
         self._pending_hidden_ids.pop(cid, None)
@@ -655,7 +659,7 @@ class AgydTUI:
                 break
         if cid == self.active_id and self.detail:
             self.detail["archived"] = bool(archived)
-        self._set_toast("已归档此对话" if archived else "已取消归档", 2.0)
+        self._set_toast(tr("tui.toast.archived") if archived else tr("tui.toast.unarchived"), 2.0)
         self._rebuild_sidebar(keep_conv_id=cid)
         self._async_fetch_list(select_id=cid if cid == self.active_id else "")
         return True
@@ -664,14 +668,14 @@ class AgydTUI:
         """Permanently delete a conversation with instant right-pane handoff and steady sidebar scroll."""
         cid = str(conv_id or "").strip()
         if not cid:
-            self._set_toast("当前没有可删除的对话")
+            self._set_toast(tr("tui.toast.no_delete"))
             return False
         try:
             self.client.delete_conversation(cid)
         except AgydAPIError as exc:
             self._set_toast(str(exc))
             return False
-        self._remove_conv_and_advance(cid, toast_prefix="已永久删除")
+        self._remove_conv_and_advance(cid, toast_prefix=tr("tui.toast.deleted"))
         return True
 
     def _async_fetch_list(self, select_id: str = "") -> None:
@@ -684,7 +688,7 @@ class AgydTUI:
                 data = self.client.list_conversations(limit=100, include_archived=self.include_archived)
                 self.events.put(("list_ok", (req_seq, data, select_id)))
             except Exception as exc:
-                self.events.put(("toast", f"拉取列表失败: {exc}"))
+                self.events.put(("toast", tr("tui.toast.list_err", exc=exc)))
 
         threading.Thread(target=_job, daemon=True).start()
 
@@ -713,7 +717,7 @@ class AgydTUI:
                 det = self.client.get_detail(conv_id, limit=40, approval_intercept=self.approval_intercept)
                 self.events.put(("detail_ok", (det, restart_sse or changed)))
             except Exception as exc:
-                self.events.put(("toast", f"加载对话失败: {exc}"))
+                self.events.put(("toast", tr("tui.toast.open_err", exc=exc)))
 
         threading.Thread(target=_job, daemon=True).start()
 
@@ -721,11 +725,11 @@ class AgydTUI:
         cid = self.active_id
         if not cid or not self.has_more or self._loading_older or self.min_step <= 1:
             if not self.has_more:
-                self._set_toast("已到达最早的历史消息")
+                self._set_toast(tr("tui.toast.at_oldest"))
             return
         self._loading_older = True
         before = self.min_step
-        self._set_toast("正在加载更早的历史消息…", 2.0)
+        self._set_toast(tr("tui.toast.loading_older"), 2.0)
 
         def _job() -> None:
             try:
@@ -853,8 +857,8 @@ class AgydTUI:
         opt = {
             "role": "user",
             "text": text,
-            "time_label": "⚡ 立即发送中…" if immediate else "发送中…",
-            "date_label": "今天",
+            "time_label": tr("tui.sending_now") if immediate else tr("tui.sending"),
+            "date_label": tr("tui.today"),
             "step_index": self.max_step + 9000,
             "_optimistic": True,
         }
@@ -941,9 +945,9 @@ class AgydTUI:
                         self._ring_bell()
                         first_title = str(finished_bg[0].get("title") or finished_bg[0].get("id", "")[:8])
                         if len(finished_bg) == 1:
-                            self._set_toast(f"✓ 后台对话已完成: {first_title}（点顶部 [✓ 完成] 或左侧查看）", 8.0)
+                            self._set_toast(tr("tui.toast.bg_done_one", title=first_title), 8.0)
                         else:
-                            self._set_toast(f"✓ {len(finished_bg)} 个后台对话已完成（点顶部 [✓ 完成×{len(self.unread_done_ids)}] 查看）", 8.0)
+                            self._set_toast(tr("tui.toast.bg_done_many", n=len(finished_bg), total=len(self.unread_done_ids)), 8.0)
                 self._known_running_ids = cur_running
                 self._list_initialized = True
 
@@ -1003,7 +1007,7 @@ class AgydTUI:
                 self._sync_message_ask_states(cid)
                 if self._is_loopback_hub():
                     pkey = read_desktop_permission_preset()
-                    self.desktop_preset_short = DESKTOP_PERMISSION_PRESETS.get(pkey, ("⚡ Turbo", ""))[0]
+                    self.desktop_preset_short = DESKTOP_PERMISSION_PRESETS.get(pkey, ("Turbo", ""))[0]
                 was_same_running = (not should_start_sse) and self.is_running and (cid == self.active_id)
                 self.mobile_approval_enabled = bool(det.get("mobile_approval_enabled", self.approval_intercept))
                 self.is_running = bool(det.get("is_running"))
@@ -1018,7 +1022,7 @@ class AgydTUI:
                     self._start_sse(self.active_id, self.max_step)
                 if was_same_running and not self.is_running:
                     if self.queued_messages:
-                        self._set_toast("✓ 本轮已完成，自动发送队列中的下一条…", 3.0)
+                        self._set_toast(tr("tui.toast.auto_flush"), 3.0)
                         self._flush_next_queued()
                     else:
                         self._on_active_run_finished(cid)
@@ -1037,7 +1041,7 @@ class AgydTUI:
                     self.min_step = int(det.get("min_step") or self.min_step)
                     self.has_more = bool(det.get("has_more"))
                     self.pin_bottom = False
-                    self._set_toast(f"已加载 {len(fresh)} 条更早消息", 2.0)
+                    self._set_toast(tr("tui.toast.loaded_older", n=len(fresh)), 2.0)
                 else:
                     self.has_more = False
             elif kind == "image_ready":
@@ -1045,7 +1049,7 @@ class AgydTUI:
                 pass
             elif kind == "older_err":
                 self._loading_older = False
-                self._set_toast(f"加载历史失败: {payload}", 3.5)
+                self._set_toast(tr("tui.toast.older_err", err=payload), 3.5)
             elif kind == "sse":
                 self._apply_sse(*payload)
             elif kind == "sent_ok":
@@ -1056,17 +1060,11 @@ class AgydTUI:
                     from_question = False
                 for m in self.messages:
                     if m.get("_optimistic"):
-                        m["time_label"] = "⚡ 已插队送达" if immediate else "已送达"
+                        m["time_label"] = tr("tui.sent_now") if immediate else tr("tui.sent")
                 if from_question:
-                    self._set_toast(
-                        "✓ 已提交选择（若桌面端仍挂着原选择弹窗，请在桌面端点确认或取消）",
-                        4.5,
-                    )
+                    self._set_toast(tr("tui.toast.q_submitted"), 4.5)
                 else:
-                    self._set_toast(
-                        "⚡ 已立即插队发送到运行中的 AGY" if immediate else "已发送到桌面 AGY",
-                        2.5,
-                    )
+                    self._set_toast(tr("tui.toast.injected") if immediate else tr("tui.toast.sent_desktop"), 2.5)
             elif kind == "sent_err":
                 if isinstance(payload, tuple):
                     err_msg, dismissed_q, dismissed_fb = payload
@@ -1080,7 +1078,7 @@ class AgydTUI:
                         self._async_open_conv(self.active_id, restart_sse=False)
                 if dismissed_fb:
                     self._dismissed_feedback_artifacts.discard(dismissed_fb)
-                self._set_toast(f"发送失败: {err_msg}", 4.5)
+                self._set_toast(tr("tui.toast.send_err", err=err_msg), 4.5)
         return dirty
 
     def _apply_sse(self, cid: str, evt: str, data: dict[str, Any]) -> None:
@@ -1111,10 +1109,10 @@ class AgydTUI:
                 self.completed_info = None
             if self.pending_approvals and self.pending_approvals[0]["id"] != prev_apr:
                 self._ring_bell()
-                self._set_toast("⚠ 收到 AGY 权限确认：点击按钮、按 ^Y 或输 y 回车处理", 6.0)
+                self._set_toast(tr("tui.toast.new_apr"), 6.0)
             if was_running and not self.is_running:
                 if self.queued_messages:
-                    self._set_toast("✓ 本轮已完成，自动发送队列中的下一条…", 3.0)
+                    self._set_toast(tr("tui.toast.auto_flush"), 3.0)
                     self._async_open_conv(self.active_id, restart_sse=False)
                     self._async_fetch_list()
                     self._flush_next_queued()
@@ -1273,7 +1271,7 @@ class AgydTUI:
             action_new_conversation(self, stdscr, anchor=anchor)
         elif action == "refresh_list":
             self._async_fetch_list()
-            self._set_toast("已刷新桌面项目与会话列表", 2.0)
+            self._set_toast(tr("tui.toast.refreshed"), 2.0)
         elif action == "clear_filter":
             self.sidebar_filter = ""
             self._rebuild_sidebar()
@@ -1308,7 +1306,7 @@ class AgydTUI:
                     title = Path(raw_target.split("#", 1)[0].split("?", 1)[0]).name or "Image"
                     run_image_modal(stdscr, title, grid)
                 else:
-                    self._set_toast("图片预览尚未就绪或无法解码", 2.5)
+                    self._set_toast(tr("tui.toast.img_not_ready"), 2.5)
         elif action == "toggle_select_mode":
             self._toggle_select_mode()
         elif action == "quick_menu":
@@ -1318,7 +1316,7 @@ class AgydTUI:
         elif action == "toggle_thoughts":
             self.show_thoughts = not self.show_thoughts
             self._persist_ui_state()
-            self._set_toast("已展开全部思考过程" if self.show_thoughts else "已折叠思考过程", 2.0)
+            self._set_toast(tr("tui.toast.thoughts_on") if self.show_thoughts else tr("tui.toast.thoughts_off"), 2.0)
         elif action == "toggle_thought_item":
             mkey = str(payload or "")
             if mkey:
@@ -1335,7 +1333,7 @@ class AgydTUI:
         elif action == "toggle_archived":
             self.include_archived = not self.include_archived
             self._persist_ui_state()
-            self._set_toast("已显示归档对话" if self.include_archived else "已隐藏归档对话", 2.0)
+            self._set_toast(tr("tui.toast.archived_on") if self.include_archived else tr("tui.toast.archived_off"), 2.0)
             self._async_fetch_list()
         elif action == "open_palette":
             action_quick_menu(self, stdscr, anchor=anchor)
@@ -1365,7 +1363,7 @@ class AgydTUI:
         elif action == "queue_cancel":
             if self.queued_messages:
                 self.queued_messages.pop(0)
-                self._set_toast("已取消待发送消息", 2.0)
+                self._set_toast(tr("tui.toast.queue_cleared"), 2.0)
         elif action == "send_now":
             action_send_now(self)
         elif action == "send_input":
@@ -1387,7 +1385,7 @@ class AgydTUI:
                 action_send_now(self)
             return
         if text == "/":
-            chosen = run_picker_modal(stdscr, "快捷命令", SLASH_OPTIONS)
+            chosen = run_picker_modal(stdscr, tr("tui.palette.short"), slash_options())
             if chosen:
                 execute_command_or_send(self, stdscr, chosen)
             return
@@ -1473,13 +1471,13 @@ class AgydTUI:
         if key == "\x12":  # Ctrl-R Toggle global thought process & tool details
             self.show_thoughts = not self.show_thoughts
             self._persist_ui_state()
-            self._set_toast("已展开全部思考过程" if self.show_thoughts else "已折叠思考过程", 2.0)
+            self._set_toast(tr("tui.toast.thoughts_on") if self.show_thoughts else tr("tui.toast.thoughts_off"), 2.0)
             return
         if key == "\x0b":  # Ctrl-K Toggle Turbo pass-through vs Terminal manual approval
             action_toggle_approval_mode(self)
             return
         if key == curses.KEY_F1:  # F1 Command Palette
-            chosen = run_picker_modal(stdscr, "快捷命令面板（支持鼠标点击或键盘选择）", SLASH_OPTIONS)
+            chosen = run_picker_modal(stdscr, tr("tui.palette.full"), slash_options())
             if chosen:
                 execute_command_or_send(self, stdscr, chosen)
             return
@@ -1494,7 +1492,7 @@ class AgydTUI:
             elif self.pending_feedback_artifact:
                 action_artifacts(self, stdscr)
             else:
-                self._set_toast("当前无待确认或待选择弹窗")
+                self._set_toast(tr("tui.toast.no_modal"))
             return
         if key == curses.KEY_PPAGE:
             self.pin_bottom = False
@@ -1526,12 +1524,12 @@ class AgydTUI:
         if key == "A":
             self.include_archived = not self.include_archived
             self._persist_ui_state()
-            self._set_toast("已显示归档对话" if self.include_archived else "已隐藏归档对话")
+            self._set_toast(tr("tui.toast.archived_on") if self.include_archived else tr("tui.toast.archived_off"))
             self._async_fetch_list()
             return
         if key in ("r", "R"):
             self._async_fetch_list()
-            self._set_toast("已刷新桌面项目与会话列表")
+            self._set_toast(tr("tui.toast.refreshed"))
             return
 
         if not self.sidebar_rows:
@@ -1584,7 +1582,7 @@ class AgydTUI:
             nxt = not bool(conv.get("pinned"))
             try:
                 self.client.update_conversation(str(conv["id"]), pinned=nxt)
-                self._set_toast("已置顶" if nxt else "已取消置顶")
+                self._set_toast(tr("tui.toast.pinned") if nxt else tr("tui.toast.unpinned"))
                 self._async_fetch_list()
             except AgydAPIError as exc:
                 self._set_toast(str(exc))

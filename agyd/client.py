@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterator
 
 from . import __version__
 from .config import AgydConfig
+from .i18n import tr
 from .projects import create_local_project
 
 
@@ -81,7 +82,7 @@ class AgydClient:
                 detail = f"HTTP {exc.code}"
             raise AgydAPIError(f"HTTP {exc.code}: {detail}", status_code=exc.code) from exc
         except Exception as exc:
-            raise AgydAPIError(f"无法连接 AGY Hub ({self.config.base_url}): {exc}") from exc
+            raise AgydAPIError(tr("client.connect_err", url=self.config.base_url, exc=exc)) from exc
 
     def status(self) -> dict[str, Any]:
         return self._request_json("GET", "api/v1/agy/status", timeout=5.0)

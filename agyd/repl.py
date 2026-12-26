@@ -9,6 +9,7 @@ from typing import Any
 
 from .client import AgydAPIError, AgydClient
 from .formatters import format_question_answers
+from .i18n import tr
 
 
 def _print_message(msg: dict[str, Any]) -> None:
@@ -17,25 +18,25 @@ def _print_message(msg: dict[str, Any]) -> None:
         return
     tlabel = str(msg.get("time_label") or "")
     if role == "user":
-        print(f"\n\033[36;1m▸ 你 ({tlabel})\033[0m")
+        print(f"\n\033[36;1m▸ {tr('fmt.you')} ({tlabel})\033[0m")
         print(msg.get("text") or "")
     elif role == "error":
-        print(f"\n\033[31;1m✖ 错误 ({tlabel})\033[0m: {msg.get('text') or ''}")
+        print(f"\n\033[31;1m{tr('fmt.err_hdr')} ({tlabel})\033[0m: {msg.get('text') or ''}")
     else:
         model = str(msg.get("model") or "")
         tools = msg.get("tools") or []
         meta = f" [{model}]" if model else ""
         print(f"\n\033[32;1m◆ AGY{meta} ({tlabel})\033[0m")
         if tools:
-            print(f"\033[2m  ⚡ 工具: {', '.join(tools)}\033[0m")
+            print(f"\033[2m  ⚡ {tr('repl.tools_prefix')}: {', '.join(tools)}\033[0m")
         if msg.get("text"):
             print(msg["text"])
         for art in msg.get("artifacts") or []:
-            tag = " [待批准: 输入 /proceed]" if art.get("request_feedback") else ""
+            tag = tr("repl.art_pending") if art.get("request_feedback") else ""
             print(f"\033[33m  📄 {art.get('filename')}{tag}\033[0m")
         ask = msg.get("ask_questions")
         if isinstance(ask, dict) and ask.get("questions") and not ask.get("answered"):
-            print("\033[33;1m  ❓ AGY 等待选择（输入 /ask 交互回答）：\033[0m")
+            print(f"\033[33;1m{tr('repl.ask_waiting')}\033[0m")
             for qi, q in enumerate(ask["questions"], start=1):
                 print(f"    {qi}. {q.get('question')}")
                 for oi, opt in enumerate(q.get("options") or [], start=1):
@@ -46,7 +47,7 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
     try:
         detail = client.get_detail(conv_id, limit=20)
     except AgydAPIError as exc:
-        print(f"无法打开对话 {conv_id}: {exc}", file=sys.stderr)
+        print(tr("repl.open_err", cid=conv_id, exc=exc), file=sys.stderr)
         return 1
 
     print(f"\033[1m══ {detail.get('title') or conv_id} ({detail.get('workspace_label') or 'AGY Desktop'}) ══\033[0m")
@@ -76,7 +77,7 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
                             tool = str(data.get("active_tool") or "")
                             if data.get("is_running") and tool and tool != state["last_tool"]:
                                 state["last_tool"] = tool
-                                print(f"\n\033[2m  ◌ 正在调用 {tool}…\033[0m", flush=True)
+                                print(f"\n\033[2m  ◌ {tr('repl.calling_tool', tool=tool)}\033[0m", flush=True)
                             prev_ids = {a.get("id") for a in state["pending_approvals"]}
                             state["pending_approvals"] = list(data.get("pending_approvals") or [])
                             aq = data.get("active_question")
@@ -95,8 +96,8 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
                             for apr in state["pending_approvals"]:
                                 if apr.get("id") not in prev_ids:
                                     print(
-                                        f"\n\033[33;1m⚠ 待确认 [{apr.get('tool_name')}]: {apr.get('summary')}\033[0m\n"
-                                        f"  输入 /y 允许 · /a 本会话放行 · /n 拒绝",
+                                        f"\n\033[33;1m{tr('repl.apr_header', tool=apr.get('tool_name'), summary=apr.get('summary'))}\033[0m\n"
+                                        f"{tr('repl.apr_hint')}",
                                         flush=True,
                                     )
                         elif evt == "delta":
@@ -113,7 +114,7 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
     th = threading.Thread(target=_sse_loop, daemon=True)
     th.start()
 
-    print("\n\033[2m输入消息回车发送；命令：/y 允许 /a 同类放行 /n 拒绝 /ask 答题 /proceed 批准计划 /diff /q 退出\033[0m")
+    print(f"\n\033[2m{tr('repl.help_bar')}\033[0m")
     try:
         while True:
             try:
@@ -129,22 +130,22 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
                 with state_lock:
                     aprs = list(state["pending_approvals"])
                 if not aprs:
-                    print("当前无待确认审批。")
+                    print(tr("repl.no_apr"))
                     continue
                 apr = aprs[0]
                 dec = "deny" if line == "/n" else "allow"
                 always = line == "/a"
                 try:
                     client.resolve_approval(str(apr["id"]), decision=dec, always_allow_tool=always)
-                    print("✓ 已处理审批。")
+                    print(tr("repl.apr_done"))
                 except AgydAPIError as exc:
-                    print(f"处理失败: {exc}")
+                    print(tr("repl.apr_fail", exc=exc))
                 continue
             if line == "/ask":
                 with state_lock:
                     q = state.get("active_question")
                 if not q or not q.get("questions"):
-                    print("当前无待回答选择题。")
+                    print(tr("repl.no_ask"))
                     continue
                 sels: dict[int, list[str]] = {}
                 cust: dict[int, str] = {}
@@ -153,7 +154,7 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
                     opts = item.get("options") or []
                     for oi, opt in enumerate(opts, start=1):
                         print(f"  [{oi}] {opt}")
-                    raw_ans = input("输入序号(多选用逗号)或自定义文字: ").strip()
+                    raw_ans = input(tr("repl.ask_prompt")).strip()
                     picked: list[str] = []
                     for tok in raw_ans.replace("，", ",").split(","):
                         t = tok.strip()
@@ -170,19 +171,19 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
                         if q_step > 0:
                             state["answered_q_steps"].add(q_step)
                         state["active_question"] = None
-                    print("✓ 已发送选择。")
+                    print(tr("repl.ask_sent"))
                 continue
             if line == "/proceed":
                 with state_lock:
                     arts = list(state["artifacts"])
-                fname = arts[-1].get("filename", "计划") if arts else "计划"
-                client.send_message(conv_id, f"已审阅 {fname}，批准执行，请继续推进。", model=model)
-                print(f"✓ 已批准执行 {fname}。")
+                fname = arts[-1].get("filename", tr("repl.plan_default")) if arts else tr("repl.plan_default")
+                client.send_message(conv_id, tr("repl.proceed_msg", fname=fname), model=model)
+                print(tr("repl.proceed_sent", fname=fname))
                 continue
             if line == "/diff":
                 diff = client.get_diff(conv_id)
                 if not diff.get("available"):
-                    print("当前无 Git 改动。")
+                    print(tr("repl.no_diff"))
                 else:
                     print(f"{diff.get('repo_name')} ({diff.get('branch')}) +{diff.get('insertions')} -{diff.get('deletions')}")
                     for f in diff.get("file_diffs") or []:
@@ -191,7 +192,7 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
             try:
                 client.send_message(conv_id, line, model=model)
             except AgydAPIError as exc:
-                print(f"发送失败: {exc}")
+                print(tr("repl.send_err", exc=exc))
     finally:
         stop_evt.set()
     return 0

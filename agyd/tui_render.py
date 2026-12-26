@@ -8,6 +8,7 @@ from typing import Any
 
 from . import __version__
 from .formatters import display_width, render_chat_rows, truncate_width
+from .i18n import tr
 from .theme import (
     P_ACCENT,
     P_ACTIVE_ROW,
@@ -62,14 +63,14 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     app.hit_zones = []
     h, w = stdscr.getmaxyx()
     if h < 12 or w < 52:
-        _safe_addstr(stdscr, 0, 0, "终端窗口过小，请拉大尺寸 (≥52×12)")
+        _safe_addstr(stdscr, 0, 0, tr("ui.too_small"))
         stdscr.refresh()
         return
 
     # ── 1) Top Bar (Neovim bufferline/tabline style with clickable action pills) ──
     conn_dot = "●" if app.bridge.get("can_send") else "○"
     conn_attr = curses.color_pair(P_GREEN if app.bridge.get("can_send") else P_RED) | curses.A_BOLD
-    title = str(app.detail.get("title") or "未选择对话")
+    title = str(app.detail.get("title") or tr("ui.no_conv"))
     ws_lbl = str(app.detail.get("workspace_label") or "")
     ws_part = f" ◈ {ws_lbl} │" if ws_lbl else ""
 
@@ -77,32 +78,32 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     _safe_addstr(stdscr, 0, 1, conn_dot, conn_attr)
 
     if app.select_mode:
-        perm_lbl, perm_pair = "拖选模式(F3退出)", P_AMBER
+        perm_lbl, perm_pair = tr("ui.pill.select"), P_AMBER
         all_pills = [
             (perm_lbl, "toggle_select_mode", perm_pair),
-            ("复制▾", "copy_menu", P_GREEN),
+            (tr("ui.pill.copy"), "copy_menu", P_GREEN),
         ]
     else:
         if app.approval_intercept:
-            perm_lbl, perm_pair = "需审批▾", P_AMBER
+            perm_lbl, perm_pair = tr("ui.pill.approve"), P_AMBER
         else:
             perm_lbl, perm_pair = f"{app.desktop_preset_short or 'Turbo'}▾", P_GREEN
-        thought_lbl = "视图:开▾" if app.show_thoughts else "视图▾"
+        thought_lbl = tr("ui.pill.view_on") if app.show_thoughts else tr("ui.pill.view")
         # Pure ASCII/CJK labels with exact cell width — zero emoji width drift across Windows Terminal/WSL/macOS!
         all_pills = []
         if getattr(app, "unread_done_ids", None):
-            all_pills.append((f"✓ 完成×{len(app.unread_done_ids)}", "jump_next_done", P_CYAN))
+            all_pills.append((tr("ui.pill.done", count=len(app.unread_done_ids)), "jump_next_done", P_CYAN))
         all_pills.extend([
             (perm_lbl, "perm_menu", perm_pair),
-            ("复制▾", "copy_menu", P_GREEN),
-            ("+项目", "add_project", P_FOLDER),
-            ("+对话▾", "new_conv", P_CYAN),
+            (tr("ui.pill.copy"), "copy_menu", P_GREEN),
+            (tr("ui.pill.add_proj"), "add_project", P_FOLDER),
+            (tr("ui.pill.new_conv"), "new_conv", P_CYAN),
             ("Diff▾", "diff", P_ACCENT),
-            ("文档▾", "artifacts", P_ACCENT),
-            ("模型▾", "model", P_ACCENT),
+            (tr("ui.pill.docs"), "artifacts", P_ACCENT),
+            (tr("ui.pill.model"), "model", P_ACCENT),
             (thought_lbl, "view_menu", P_PURPLE if app.show_thoughts else P_MUTED),
-            ("主题▾", "theme", P_PURPLE),
-            ("菜单▾", "quick_menu", P_CYAN),
+            (tr("ui.pill.theme"), "theme", P_PURPLE),
+            (tr("ui.pill.menu"), "quick_menu", P_CYAN),
         ])
     visible_pills: list[tuple[str, str, int]] = []
     pills_w = 1
@@ -165,10 +166,10 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         for ry in range(body_top, body_bot):
             _safe_addstr(stdscr, ry, sidebar_w, "│", curses.color_pair(sep_pair))
 
-        # Sidebar header with clickable [+项目], [归], [↻]
-        hdr_title = " ◈ 项目"
-        btn_add = "[+项目]"
-        btn_arc = "[归]" if app.include_archived else "[档]"
+        # Sidebar header with clickable [+Proj], [Arc], [↻]
+        hdr_title = tr("ui.side.title")
+        btn_add = tr("ui.side.add")
+        btn_arc = tr("ui.side.arc_on") if app.include_archived else tr("ui.side.arc_off")
         btn_ref = "[↻]"
         right_btns_w = display_width(btn_add) + display_width(btn_arc) + display_width(btn_ref) + 3
         _safe_addstr(
@@ -218,7 +219,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         else:
             app.sidebar_idx = 0
             app.sidebar_scroll = 0
-            _safe_addstr(stdscr, tree_top + 1, 1, "暂无匹配会话", curses.color_pair(P_MUTED))
+            _safe_addstr(stdscr, tree_top + 1, 1, tr("ui.side.empty"), curses.color_pair(P_MUTED))
 
         for idx_row in range(vis_rows):
             ri = app.sidebar_scroll + idx_row
@@ -270,7 +271,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                 prefix = "!" if apr > 0 else ("●" if conv.get("is_running") else ("✓" if is_unread_done else ("★" if conv.get("pinned") else "·")))
                 ws_tag = f"[{conv.get('workspace_label')}] " if (item.get("group_id") == "__pinned__" and conv.get("workspace_label")) else ""
                 is_archived = bool(conv.get("archived"))
-                done_suffix = " [完成]" if is_unread_done else (" [档]" if is_archived else "")
+                done_suffix = tr("ui.side.done_tag") if is_unread_done else (tr("ui.side.arc_tag") if is_archived else "")
                 raw_lbl = f"   {prefix} {ws_tag}{conv.get('title') or cid[:8]}{done_suffix}"
                 line_txt = truncate_width(raw_lbl, sidebar_w - 1)
                 padded = line_txt + " " * max(0, sidebar_w - 1 - display_width(line_txt))
@@ -300,8 +301,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         cur_s = next((s.get("title") for s in app.steps if s.get("status") == "in_progress"), "")
         todo_open = bool(app.show_todo_expanded) and (body_bot - chat_top >= 8)
         if not todo_open:
-            bar = f" ▸ ☑ TODO {done_n}/{len(app.steps)}" + (f" · ◌ {cur_s}" if cur_s else " · ✓ 全部完成")
-            toggle_lbl = " [展开 ^T]"
+            bar = f" ▸ ☑ TODO {done_n}/{len(app.steps)}" + (f" · ◌ {cur_s}" if cur_s else tr("ui.todo.all_done"))
+            toggle_lbl = tr("ui.todo.expand")
             max_bar = max(10, chat_w - display_width(toggle_lbl) - 2)
             _safe_addstr(stdscr, chat_top, chat_x, truncate_width(bar, max_bar), curses.color_pair(P_GREEN) | curses.A_BOLD)
             tx = max(chat_x + 2, w - display_width(toggle_lbl) - 1)
@@ -310,8 +311,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             chat_top += 1
         else:
             max_items = min(len(app.steps), max(2, min(7, (body_bot - chat_top) // 2 - 2)))
-            hdr = f" ╭─ ▾ ☑ 任务清单 ({done_n}/{len(app.steps)}) "
-            close_lbl = " [收起 ^T] ─╮"
+            hdr = tr("ui.todo.card_hdr", done=done_n, total=len(app.steps))
+            close_lbl = tr("ui.todo.collapse")
             fill = "─" * max(1, chat_w - display_width(hdr) - display_width(close_lbl) - 1)
             _safe_addstr(stdscr, chat_top, chat_x, hdr + fill + close_lbl, curses.color_pair(P_GREEN) | curses.A_BOLD)
             _add_hit(app, chat_top, chat_x, w - 1, "toggle_todo", None)
@@ -323,13 +324,13 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                     icon, pair, suffix = "✓", P_GREEN, ""
                     txt_attr = curses.color_pair(P_MUTED)
                 elif st == "in_progress":
-                    icon, pair, suffix = "◌", P_CYAN, "  ← 进行中"
+                    icon, pair, suffix = "◌", P_CYAN, tr("ui.todo.st_running")
                     txt_attr = curses.color_pair(P_CYAN) | curses.A_BOLD
                 elif st == "failed":
-                    icon, pair, suffix = "✖", P_RED, "  ← 失败"
+                    icon, pair, suffix = "✖", P_RED, tr("ui.todo.st_failed")
                     txt_attr = curses.color_pair(P_RED) | curses.A_BOLD
                 elif st == "skipped":
-                    icon, pair, suffix = "⊘", P_MUTED, "  (跳过)"
+                    icon, pair, suffix = "⊘", P_MUTED, tr("ui.todo.st_skipped")
                     txt_attr = curses.color_pair(P_MUTED)
                 else:
                     icon, pair, suffix = "○", P_MUTED, ""
@@ -340,7 +341,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                 _safe_addstr(stdscr, chat_top, w - 2, "│", curses.color_pair(P_BORDER_FOCUS))
                 chat_top += 1
             if len(app.steps) > max_items:
-                more_s = f" │   … 还有 {len(app.steps) - max_items} 项任务"
+                more_s = tr("ui.todo.more", count=len(app.steps) - max_items)
                 _safe_addstr(stdscr, chat_top, chat_x, truncate_width(more_s, chat_w - 2), curses.color_pair(P_MUTED))
                 _safe_addstr(stdscr, chat_top, w - 2, "│", curses.color_pair(P_BORDER_FOCUS))
                 chat_top += 1
@@ -351,7 +352,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     app.copy_targets = {}
     lines: list[tuple[str, str, list[tuple[str, str]]]] = []
     if app.has_more and not app.select_mode:
-        lines.append(("load_more", "  [↑ 点击此处或输入 /more 加载更早历史消息]", []))
+        lines.append(("load_more", tr("ui.chat.load_more"), []))
     lines.extend(
         render_chat_rows(
             app.messages,
@@ -368,23 +369,22 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     if app.is_running:
         run_sec = max(0.0, now - float(getattr(app, "run_started_at", 0.0) or now)) if getattr(app, "run_started_at", 0.0) > 0 else 0.0
         dur_s = f" ({int(run_sec)}s)" if run_sec >= 1.0 else ""
-        lines.append(("running", f"  ◌ AGY 正在{('调用 ' + app.active_tool) if app.active_tool else '思考'}…{dur_s}", []))
+        run_txt = tr("ui.chat.calling", tool=app.active_tool, dur=dur_s) if app.active_tool else tr("ui.chat.thinking", dur=dur_s)
+        lines.append(("running", run_txt, []))
     elif has_completed_cur:
         dur_s = str(comp.get("elapsed_str") or "")
         clk_s = str(comp.get("clock") or "")
-        meta_parts = [p for p in (f"耗时 {dur_s}" if dur_s else "", clk_s) if p]
+        meta_parts = [p for p in (tr("ui.chat.elapsed", dur=dur_s) if dur_s else "", clk_s) if p]
         meta_txt = f" ({' · '.join(meta_parts)})" if meta_parts else ""
         if comp.get("is_error"):
-            banner = f"  ─── ✖ 本轮执行出错{meta_txt} ───"
-            lines.append(("done_err", banner, []))
+            lines.append(("done_err", tr("ui.chat.banner_err", meta=meta_txt), []))
         else:
-            banner = f"  ─── ✓ 本轮回复已完成{meta_txt} ───"
-            lines.append(("done_ok", banner, []))
+            lines.append(("done_ok", tr("ui.chat.banner_ok", meta=meta_txt), []))
     if not lines:
         if app.detail.get("_loading"):
-            lines = [("muted", "  ◌ 正在加载对话内容…", [])]
+            lines = [("muted", tr("ui.chat.loading"), [])]
         else:
-            lines = [("muted", "  暂无消息，在下方输入指令，或点击左侧项目 [+] 新建桌面对话。", [])]
+            lines = [("muted", tr("ui.chat.empty"), [])]
 
     vis_h = max(1, body_bot - chat_top)
     max_scroll = max(0, len(lines) - vis_h)
@@ -460,8 +460,8 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         total_aprs = len(app.pending_approvals)
         q_lbl = f" 1/{total_aprs}" if total_aprs > 1 else ""
         exp = apr.get("expires_in_sec")
-        exp_lbl = f" · 剩余 {exp}s" if exp else ""
-        hdr = f"╭─ ⚠ 待确认{q_lbl} [{apr.get('tool_name', 'tool')}]{exp_lbl} "
+        exp_lbl = tr("ui.apr.rem", sec=exp) if exp else ""
+        hdr = tr("ui.apr.hdr", q=q_lbl, tool=apr.get("tool_name", "tool"), exp=exp_lbl)
         _safe_addstr(
             stdscr,
             dock_y,
@@ -477,11 +477,11 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         _safe_addstr(stdscr, dock_y + 2, 0, "╰─ ", curses.color_pair(P_AMBER))
         bx = 3
         apr_btns = [
-            (" ✓ 允许 (y) ", "apr_allow", P_BTN_ALLOW),
-            (" ✓ 同类放行 (a) ", "apr_always", P_BTN_ALWAYS),
-            (" ✕ 拒绝 (n) ", "apr_deny", P_BTN_DENY),
-            (" ✎ 附原因 (r) ", "apr_reason", P_BTN_WARN),
-            (" 详情 (^Y) ", "apr_modal", P_STATUS_SUB),
+            (tr("ui.apr.btn_allow"), "apr_allow", P_BTN_ALLOW),
+            (tr("ui.apr.btn_always"), "apr_always", P_BTN_ALWAYS),
+            (tr("ui.apr.btn_deny"), "apr_deny", P_BTN_DENY),
+            (tr("ui.apr.btn_reason"), "apr_reason", P_BTN_WARN),
+            (tr("ui.apr.btn_detail"), "apr_modal", P_STATUS_SUB),
         ]
         for blbl, bact, bpair in apr_btns:
             bw = display_width(blbl)
@@ -495,16 +495,16 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
 
     elif has_hint_strip:
         if has_ask:
-            txt = " ❓ AGY 正在等待你的选择题回复  "
-            btn = " [ 打开选择题 (^Y) ] "
+            txt = tr("ui.hint.ask")
+            btn = tr("ui.hint.ask_btn")
             _safe_addstr(stdscr, dock_y, 0, txt, curses.color_pair(P_AMBER) | curses.A_BOLD)
             bx = display_width(txt)
             _safe_addstr(stdscr, dock_y, bx, btn, curses.color_pair(P_BTN_WARN) | curses.A_BOLD)
             _add_hit(app, dock_y, bx, bx + display_width(btn) - 1, "open_question", None)
         else:
-            fname = str((app.pending_feedback_artifact or {}).get("filename") or "计划书")
-            txt = f" 📄 {fname} 等待审阅批准  "
-            btn = " [ 预览并批准 (^A) ] "
+            fname = str((app.pending_feedback_artifact or {}).get("filename") or tr("repl.plan_default"))
+            txt = tr("ui.hint.plan", fname=fname)
+            btn = tr("ui.hint.plan_btn")
             _safe_addstr(stdscr, dock_y, 0, txt, curses.color_pair(P_PURPLE) | curses.A_BOLD)
             bx = display_width(txt)
             _safe_addstr(stdscr, dock_y, bx, btn, curses.color_pair(P_BTN_ALWAYS) | curses.A_BOLD)
@@ -514,12 +514,12 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     if has_queue:
         q_first = app.queued_messages[0].replace("\n", " ↵ ")
         q_btns = [
-            (" ⚡ 立即发送 (^G) ", "queue_send_now", P_BTN_WARN),
-            (" ✎ 编辑 ", "queue_edit", P_STATUS_SUB),
-            (" ✕ 取消 ", "queue_cancel", P_BTN_DENY),
+            (tr("ui.queue.send_now"), "queue_send_now", P_BTN_WARN),
+            (tr("ui.queue.edit"), "queue_edit", P_STATUS_SUB),
+            (tr("ui.queue.cancel"), "queue_cancel", P_BTN_DENY),
         ]
         q_btns_w = sum(display_width(b[0]) + 1 for b in q_btns)
-        q_prefix = f" ⏳ 待发送({len(app.queued_messages)}): "
+        q_prefix = tr("ui.queue.prefix", count=len(app.queued_messages))
         q_prev = truncate_width(q_first, max(8, w - display_width(q_prefix) - q_btns_w - 2))
         _safe_addstr(stdscr, dock_y, 0, q_prefix, curses.color_pair(P_AMBER) | curses.A_BOLD)
         _safe_addstr(stdscr, dock_y, display_width(q_prefix), q_prev, curses.color_pair(P_NORMAL))
@@ -534,11 +534,11 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
 
     # ── 6) Multi-line Input Box ──
     border_pair = P_BORDER_FOCUS if app.focus == "input" else P_BORDER
-    model_tag = app._format_model_label(app.selected_model) or str(app.detail.get("model_short") or "默认模型")
+    model_tag = app._format_model_label(app.selected_model) or str(app.detail.get("model_short") or tr("ui.input.default_model"))
     line_cnt = len(app.input_buf.lines)
     ln_tag = f" · Ln {app.input_buf.row + 1}/{line_cnt}" if line_cnt > 1 else ""
-    run_hint = " · 运行中: Enter排队 / ^G立即发送" if app.is_running else " · ^J/Shift+Enter换行"
-    send_btn = " ⚡ 立即发送 " if app.is_running else " ↵ 发送 "
+    run_hint = tr("ui.input.hint_running") if app.is_running else tr("ui.input.hint_idle")
+    send_btn = tr("ui.input.btn_send_now") if app.is_running else tr("ui.input.btn_send")
     send_pair = P_BTN_WARN if app.is_running else P_MODE_INSERT
     send_w = display_width(send_btn)
 
@@ -550,7 +550,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
     hint_x = 3 + display_width(model_pill)
     if has_completed_cur:
         dur_s = str(comp.get("elapsed_str") or "")
-        done_pill = f" ✖ 出错 " if comp.get("is_error") else (f" ✓ 已完成 {dur_s} " if dur_s else " ✓ 已完成 ")
+        done_pill = tr("ui.input.done_err") if comp.get("is_error") else (tr("ui.input.done_ok", dur=dur_s) if dur_s else tr("ui.input.done_ok_short"))
         done_pair = P_BTN_DENY if comp.get("is_error") else P_MODE_RUNNING
         if hint_x + display_width(done_pill) + 2 < w - send_w:
             _safe_addstr(stdscr, dock_y, hint_x + 1, done_pill, curses.color_pair(done_pair) | curses.A_BOLD)
@@ -581,7 +581,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         _safe_addstr(stdscr, ry, 0, pfx, curses.color_pair(P_ACCENT if app.focus == "input" else P_MUTED) | curses.A_BOLD)
         txt = vis_in_lines[r_i] if r_i < len(vis_in_lines) else ""
         if not txt and app.input_buf.is_empty and r_i == 0:
-            ph = "输入指令（^J 或 Shift+Enter 换行，输入 / 呼出命令面板，鼠标点击左侧切会话）"
+            ph = tr("ui.input.placeholder")
             _safe_addstr(stdscr, ry, prefix_w, truncate_width(ph, avail_in_w), curses.color_pair(P_MUTED))
         else:
             _safe_addstr(stdscr, ry, prefix_w, txt, curses.color_pair(P_NORMAL))
@@ -629,11 +629,11 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
 
     has_toast = bool(app.toast and now < app.toast_until)
     if app.select_mode:
-        mid_msg = " 自由拖选模式：直接鼠标拖选并复制（PgUp/PgDn翻页 · 按 F3 或 Esc 恢复点击模式）"
+        mid_msg = tr("ui.bar.select_msg")
     elif has_toast:
         mid_msg = f" {app.toast}"
     else:
-        mid_msg = " F3自由拖选 · Shift+拖选也可直接选 · 点[复制]一键复制 · ^K切Turbo · F1命令"
+        mid_msg = tr("ui.bar.default_msg")
     mid_max = max(0, w - x_pos - right_w - 2)
     if mid_max > 4:
         _safe_addstr(

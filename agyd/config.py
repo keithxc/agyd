@@ -19,6 +19,7 @@ class AgydConfig:
     node_id: str = "agyd-tui"
     default_model: str = ""
     theme: str = ""
+    lang: str = ""
     approval_intercept: bool = False  # Default False -> honor Desktop Turbo without blocking tools
     last_conv_id: str = ""
     last_project_id: str = ""
@@ -65,6 +66,7 @@ def load_config(
     *,
     hub_url: str | None = None,
     api_token: str | None = None,
+    lang: str | None = None,
     config_path: Path | None = None,
 ) -> AgydConfig:
     """Resolve config: CLI flags > env vars > ~/.config/agyd/config.json > localhost default."""
@@ -87,6 +89,11 @@ def load_config(
     node_id = os.environ.get("AGYD_NODE_ID", "").strip() or str(stored.get("node_id") or "").strip() or "agyd-tui"
     default_model = str(stored.get("default_model") or "").strip()
     theme = os.environ.get("AGYD_THEME", "").strip() or str(stored.get("theme") or "").strip()
+    resolved_lang = (
+        (lang or "").strip()
+        or os.environ.get("AGYD_LANG", "").strip()
+        or str(stored.get("lang") or "").strip()
+    )
 
     env_intercept = os.environ.get("AGYD_APPROVAL_INTERCEPT")
     approval_intercept = _as_bool(
@@ -111,6 +118,7 @@ def load_config(
         node_id=node_id,
         default_model=default_model,
         theme=theme,
+        lang=resolved_lang,
         approval_intercept=approval_intercept,
         last_conv_id=last_conv_id,
         last_project_id=last_project_id,
@@ -129,6 +137,7 @@ def save_config(
     api_token: str | None = None,
     default_model: str | None = None,
     theme: str | None = None,
+    lang: str | None = None,
     approval_intercept: bool | None = None,
     last_conv_id: str | None = None,
     last_project_id: str | None = None,
@@ -150,6 +159,8 @@ def save_config(
         current["default_model"] = default_model.strip()
     if theme is not None:
         current["theme"] = theme.strip()
+    if lang is not None:
+        current["lang"] = lang.strip()
     if approval_intercept is not None:
         current["approval_intercept"] = bool(approval_intercept)
     if last_conv_id is not None:

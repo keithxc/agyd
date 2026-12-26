@@ -15,6 +15,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
+from .i18n import tr
+
 # Span = (style_key, text)
 Span = tuple[str, str]
 # RichLine = (action_tag, plain_text, spans)
@@ -584,8 +586,8 @@ def _render_code_block(
     out: list[RichLine] = []
     lang_lbl = (lang or "code").strip() or "code"
     if copy_targets is not None and code_text.strip() and ckey:
-        copy_targets[ckey] = (f"代码块 ({lang_lbl})", code_text)
-        copy_lbl = " [复制代码]"
+        copy_targets[ckey] = (tr("md.code_block", lang=lang_lbl), code_text)
+        copy_lbl = tr("md.copy_code")
         bar_tag = f"copy_code:{ckey}"
     else:
         copy_lbl = ""
@@ -727,9 +729,9 @@ def render_blocks_rich(
                     for idx_i, u in enumerate(imgs, start=1):
                         url_s = str(u or "").strip()
                         if url_s:
-                            out.extend(image_renderer(url_s, f"附图 {idx_i}", width))
+                            out.extend(image_renderer(url_s, tr("md.image_caption", idx=idx_i), width))
                 else:
-                    lbl = f"[附图 ×{len(imgs)} — 可在桌面端或移动端查看]"
+                    lbl = tr("md.images_fallback", count=len(imgs))
                     out.append(("accent", lbl, [("accent", lbl)]))
         else:
             # Paragraph blocks may contain Markdown pipe tables, alerts, or multi-line inline Markdown!

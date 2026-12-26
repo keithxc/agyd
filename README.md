@@ -19,7 +19,7 @@ Connect directly to your live Antigravity Desktop workspace from any terminal or
 - **Zero External Dependencies**: Built purely on Python 3.10+ stdlib (`curses`, `urllib`, `http.client`, `json`, `threading`). Instant startup, works out of the box on macOS and Linux over SSH or tmux.
 - **Neovim-First Craft**: Rounded box-drawing panes, Lualine-inspired status bar, and 6 built-in 256-color palettes (`TokyoNight Night`, `Catppuccin Mocha`, `Kanagawa Wave`, `Gruvbox Dark`, `Rosé Pine`, `Everforest Dark`) — auto-detecting `~/.local/state/nvim/colorscheme`.
 - **Full Mouse + Keyboard Parity**: Wide-terminal **SGR 1006** extended mouse (> 95 columns), anchored top-bar dropdown popovers, clickable sidebar folder tree, clickable approval & send-now buttons, and full Vim-friendly keyboard navigation.
-- **SSH-Friendly Copy & Selection**: Click `[复制]` / `[复制代码]` on any message or code fence to copy clean unwrapped text straight to your local clipboard over SSH via **OSC 52** (plus `pbcopy` / `wl-copy` / `xclip` locally), or press `F3` for Select Mode.
+- **SSH-Friendly Copy & Selection**: Click `[Copy]` / `[Copy Code]` on any message or code fence to copy clean unwrapped text straight to your local clipboard over SSH via **OSC 52** (plus `pbcopy` / `wl-copy` / `xclip` locally), or press `F3` for Select Mode.
 
 ---
 
@@ -75,7 +75,7 @@ Configuration and remembered UI preferences (last model, theme, sidebar/thought/
 | `agyd new [-p project] [-m model] "<prompt>"` | Create a new Desktop conversation in a project and stream output |
 | `agyd diff [index_or_id] [--scope working\|last_commit]` | Display colorized Git diff from the conversation's workspace |
 | `agyd doctor` | Verify Hub, Desktop Sidecar, Hooks, and LS environment connectivity |
-| `agyd config [--set-url ...] [--set-token ...] [--set-model ...] [--set-theme ...]` | Inspect or update host-local configuration |
+| `agyd config [--set-url ...] [--set-token ...] [--set-model ...] [--set-theme ...] [--set-lang en\|zh-TW\|zh-CN]` | Inspect or update host-local configuration |
 
 ---
 
@@ -83,15 +83,15 @@ Configuration and remembered UI preferences (last model, theme, sidebar/thought/
 
 | Feature | Keyboard / Slash | Mouse |
 | :--- | :--- | :--- |
-| **Top Bar Popovers** | `Ctrl-K` (Permission), `Ctrl-O` (Model), `/view`, `/copy`, `F1` (Menu) | Click `[⚡Turbo▾]`, `[模型▾]`, `[视图▾]`, `[复制▾]`, `[菜单▾]` |
+| **Top Bar Popovers** | `Ctrl-K` (Permission), `Ctrl-O` (Model), `/view`, `/copy`, `F1` (Menu) | Click `[Turbo▾]`, `[Model▾]`, `[View▾]`, `[Copy▾]`, `[Menu▾]` |
 | **Folder Project Tree** | `Tab` / `Ctrl-B` sidebar, `j`/`k` move, `h`/`l` collapse, `Ctrl-P` add folder | Click folder to fold/expand, click conversation to switch, wheel scroll |
 | **Multi-line Input** | `Ctrl-J`, `Shift+Enter`, `Alt+Enter`, trailing `\` + `Enter`, bracketed paste | Click composer to focus; `↑`/`↓` navigates lines or recalls sent history |
-| **Mid-run Queue & Send Now** | `Enter` queues while running; `Ctrl-G` / `Ctrl+Enter` / `/sendnow` injects immediately | Click `[⚡ 立即发送]` or `[✕ 清空]` on the live queue bar |
-| **TODO & Thinking Process** | `Ctrl-T` / `/todo` expands TODO card; `Ctrl-R` / `/thought` toggles thinking & tools | Click top TODO strip or any `▸ 💭 思考过程` accordion header |
-| **Approvals & Turbo Mode** | `Ctrl-K` / `/turbo` toggles pass-through vs intercept; `y`/`a`/`n` or `Ctrl-Y` / `F2` | Click `[✓ 允许]` / `[✓ 同类放行]` / `[✕ 拒绝]` directly on card |
-| **SSH Clipboard Copy** | `/copy` opens copy picker; `F3` / `/select` enters Select Mode (`Esc` exits) | Click `[复制]` on any message, `[复制代码]` on code blocks, or `Shift+Drag` |
-| **Artifacts & Git Diff** | `Ctrl-A` / `/artifacts` (with `Proceed` button), `Ctrl-D` / `/diff` | Click Lualine Git branch pill or open via `[菜单▾]` |
-| **Themes & Quit** | `/theme` (6 Neovim presets), `Ctrl-Q` / `Ctrl-C` / `/q` | Click Lualine theme badge |
+| **Mid-run Queue & Send Now** | `Enter` queues while running; `Ctrl-G` / `Ctrl+Enter` / `/sendnow` injects immediately | Click `[⚡ Send Now]` or `[✕ Clear]` on the live queue bar |
+| **TODO & Thinking Process** | `Ctrl-T` / `/todo` expands TODO card; `Ctrl-R` / `/thought` toggles thinking & tools | Click top TODO strip or any `▸ 💭 Thinking` accordion header |
+| **Approvals & Turbo Mode** | `Ctrl-K` / `/turbo` toggles pass-through vs intercept; `y`/`a`/`n` or `Ctrl-Y` / `F2` | Click `[✓ Allow]` / `[✓ Always]` / `[✕ Deny]` directly on card |
+| **SSH Clipboard Copy** | `/copy` opens copy picker; `F3` / `/select` enters Select Mode (`Esc` exits) | Click `[Copy]` on any message, `[Copy Code]` on code blocks, or `Shift+Drag` |
+| **Artifacts & Git Diff** | `Ctrl-A` / `/artifacts` (with `Proceed` button), `Ctrl-D` / `/diff` | Click Lualine Git branch pill or open via `[Menu▾]` |
+| **Themes, Language & Quit** | `/theme` (6 Neovim presets), `/lang` (`en`/`zh-TW`/`zh-CN`), `Ctrl-Q` / `/q` | Click Lualine theme badge or open `[Menu▾]` |
 
 ---
 
@@ -109,7 +109,7 @@ Configuration and remembered UI preferences (last model, theme, sidebar/thought/
 - `GET /api/v1/agy/conversations/{id}/diff` & `/artifact` — Workspace Git diffs and Markdown artifacts
 - `POST /api/v1/agy/projects` — Register a local directory as an Antigravity project
 
-Environment variables: `AGYD_HUB_URL`, `AGYD_API_TOKEN`, `AGYD_NODE_ID`, `AGYD_THEME`, `AGYD_APPROVAL_INTERCEPT`, `AGYD_CONFIG` (with backward-compatible `LARUM_HUB_URL` / `LARUM_API_TOKEN` fallbacks).
+Environment variables: `AGYD_HUB_URL`, `AGYD_API_TOKEN`, `AGYD_NODE_ID`, `AGYD_THEME`, `AGYD_LANG` (`en` default, `zh-TW`, `zh-CN`), `AGYD_APPROVAL_INTERCEPT`, `AGYD_CONFIG` (with backward-compatible `LARUM_HUB_URL` / `LARUM_API_TOKEN` fallbacks).
 
 ---
 

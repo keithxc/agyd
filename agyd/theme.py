@@ -31,7 +31,7 @@ class ThemePalette:
 THEMES: dict[str, ThemePalette] = {
     "tokyonight-night": ThemePalette(
         name="tokyonight-night",
-        label="TokyoNight Night (Neovim 默认)",
+        label="TokyoNight Night",
         muted=60,
         border=238,
         border_focus=111,

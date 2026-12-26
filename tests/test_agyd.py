@@ -50,11 +50,11 @@ def test_cjk_width_wrapping_and_formatters() -> None:
     assert all(display_width(line) <= 8 for line in wrapped)
 
     ans_single = format_question_answers(
-        [{"question": "选方案", "options": ["(Recommended) 方案A", "方案B"]}],
-        {0: ["(Recommended) 方案A"]},
-        {0: "加单测"},
+        [{"question": "Pick option", "options": ["(Recommended) Plan A", "Plan B"]}],
+        {0: ["(Recommended) Plan A"]},
+        {0: "add tests"},
     )
-    assert ans_single == "我选择：方案A；加单测"
+    assert ans_single == "I choose: Plan A; add tests"
 
     lines = render_chat_lines(
         [
@@ -503,7 +503,7 @@ def test_run_completion_indicators_active_and_background(tmp_path: Path, monkeyp
     assert app.completed_info["conv_id"] == "conv-active"
     assert app.completed_info["is_error"] is False
     assert app.completed_info["elapsed_str"].endswith("s")
-    assert "回复已完成" in app.toast
+    assert "finished" in app.toast
     assert len(bells) == 1
 
     # Calling _on_active_run_finished again immediately does not double-ring
@@ -550,7 +550,7 @@ def test_run_completion_indicators_active_and_background(tmp_path: Path, monkeyp
     app._drain_events()
     assert "conv-bg" in app.unread_done_ids
     assert len(bells) == 2
-    assert "后台对话已完成" in app.toast
+    assert "Background done" in app.toast
 
     # Folder group carries done_count so even collapsed folders show ✓1
     rows = build_sidebar_rows(app.conversations, app.projects, set(), active_conv_id="conv-active", done_ids=app.unread_done_ids)
@@ -661,9 +661,9 @@ def test_automations_and_other_folders_are_separated() -> None:
     rows = build_sidebar_rows(convs, projects, set())
     groups = {r["group_id"]: r for r in rows if r["kind"] == "group"}
     assert "p-app" in groups
-    assert AUTOMATIONS_GROUP_ID in groups and groups[AUTOMATIONS_GROUP_ID]["label"] == "自动化"
+    assert AUTOMATIONS_GROUP_ID in groups and groups[AUTOMATIONS_GROUP_ID]["label"] == "Automations"
     assert groups[AUTOMATIONS_GROUP_ID]["count"] == 2
-    assert OTHER_GROUP_ID in groups and groups[OTHER_GROUP_ID]["label"] == "其他"
+    assert OTHER_GROUP_ID in groups and groups[OTHER_GROUP_ID]["label"] == "Other"
     assert groups[OTHER_GROUP_ID]["count"] == 1
 
     auto_cids = [r["conv"]["id"] for r in rows if r["kind"] == "conv" and r["group_id"] == AUTOMATIONS_GROUP_ID]
@@ -945,6 +945,35 @@ def test_active_question_dismisses_on_submit_and_ignores_stale_replays(tmp_path:
     app._drain_events()
     assert q_key not in app._answered_questions
     assert "conv-retry" in reopened
+
+
+def test_i18n_catalog_parity_and_english_default(tmp_path: Path) -> None:
+    import re
+    from agyd.i18n import get_lang, set_lang, tr
+    from agyd.i18n_en import STRINGS as EN
+    from agyd.i18n_zh_cn import STRINGS as ZH_CN
+    from agyd.i18n_zh_tw import STRINGS as ZH_TW
+
+    assert set(EN.keys()) == set(ZH_TW.keys()) == set(ZH_CN.keys())
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    offenders = [k for k, v in EN.items() if cjk_re.search(v)]
+    assert offenders == [], f"Unexpected CJK in English catalog: {offenders}"
+
+    prev = get_lang()
+    try:
+        assert set_lang("en") == "en"
+        assert tr("ui.pill.copy") == "Copy▾"
+        assert set_lang("zh-TW") == "zh-TW"
+        assert tr("ui.pill.copy") == "複製▾"
+        assert set_lang("zh-CN") == "zh-CN"
+        assert tr("ui.pill.copy") == "复制▾"
+
+        saved = save_config(lang="zh-TW", config_path=tmp_path / "lang.json")
+        assert saved.lang == "zh-TW"
+        assert load_config(lang="en", config_path=tmp_path / "lang.json").lang == "en"
+    finally:
+        set_lang(prev)
+
 
 
 
