@@ -1,6 +1,6 @@
 # agyd
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-7aa2f7.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-9ece6a.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20(stdlib)-bb9af7.svg)](pyproject.toml)
 [![Website](https://img.shields.io/badge/Pages-keithxc.github.io%2Fagyd-7dcfff.svg)](https://keithxc.github.io/agyd/)
@@ -124,4 +124,4 @@ pytest -v tests/test_agyd.py
 
 ## License
 
-Released under the [MIT License](LICENSE). Built by [KeithMo](https://keithxc.github.io/).
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`). Built by [KeithMo](https://keithxc.github.io/).

@@ -8,14 +8,13 @@ version = "0.2.1"
 description = "Zero-dependency Neovim-styled terminal TUI & CLI controller for Antigravity Desktop"
 requires-python = ">=3.10"
 readme = "README.md"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 authors = [{ name = "KeithMo", email = "75361919+keithxc@users.noreply.github.com" }]
 keywords = ["tui", "curses", "neovim", "antigravity", "terminal", "ssh", "cli"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console :: Curses",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: MacOS",
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
