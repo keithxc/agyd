@@ -227,22 +227,27 @@ def wrap_spans(
     *,
     first_prefix: list[Span] | None = None,
     cont_prefix: list[Span] | None = None,
+    min_width: int = 8,
 ) -> list[list[Span]]:
     """Wrap styled spans cleanly to column width (Latin words intact, CJK breaks on any glyph)."""
     f_pfx = list(first_prefix or [])
     c_pfx = list(cont_prefix if cont_prefix is not None else f_pfx)
-    pfx_w = max(sum(_disp_width(t) for _, t in f_pfx), sum(_disp_width(t) for _, t in c_pfx))
-    wrap_w = max(8, width - pfx_w)
+    f_pfx_w = sum(_disp_width(t) for _, t in f_pfx)
+    c_pfx_w = sum(_disp_width(t) for _, t in c_pfx)
+    first_wrap_w = max(min_width, width - f_pfx_w)
+    cont_wrap_w = max(min_width, width - c_pfx_w)
+    wrap_w = first_wrap_w
 
     rows: list[list[Span]] = []
     cur: list[Span] = list(f_pfx)
     cur_w = 0
 
     def _newline() -> None:
-        nonlocal cur, cur_w
+        nonlocal cur, cur_w, wrap_w
         rows.append(cur)
         cur = list(c_pfx)
         cur_w = 0
+        wrap_w = cont_wrap_w
 
     def _emit(style: str, chunk: str, cw: int) -> None:
         nonlocal cur_w
@@ -333,88 +338,242 @@ def _is_table_sep(trimmed: str) -> bool:
     return has_dash
 
 
+_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+
 def _split_table_cells(line: str) -> list[str]:
+    """Split a Markdown pipe table row while preserving escaped `\\|` and pipes inside inline `` `code` ``."""
     t = line.strip()
     if t.startswith("|"):
         t = t[1:]
-    if t.endswith("|"):
+    if t.endswith("|") and not t.endswith("\\|"):
         t = t[:-1]
-    return [cell.strip() for cell in t.split("|")]
-
-
-def _clip_spans_to_width(spans: list[Span], max_cols: int) -> tuple[list[Span], int]:
-    """Clip a span list cleanly to `max_cols`, returning `(clipped_spans, actual_width)`."""
-    if max_cols <= 0:
-        return [], 0
-    total_w = sum(_disp_width(t) for _, t in spans)
-    if total_w <= max_cols:
-        return list(spans), total_w
-    limit = max(0, max_cols - 1)
-    out: list[Span] = []
-    cur_w = 0
-    for st, tx in spans:
-        buf: list[str] = []
-        for ch in tx:
-            cw = _ch_width(ch)
-            if cur_w + cw > limit:
-                if buf:
-                    _push_span(out, st, "".join(buf))
-                _push_span(out, "muted", "…")
-                return out, cur_w + 1
+    cells: list[str] = []
+    buf: list[str] = []
+    in_code = False
+    i = 0
+    n = len(t)
+    while i < n:
+        ch = t[i]
+        if ch == "\\" and i + 1 < n and t[i + 1] == "|":
+            buf.append("|")
+            i += 2
+            continue
+        if ch == "`":
+            in_code = not in_code
             buf.append(ch)
-            cur_w += cw
-        if buf:
-            _push_span(out, st, "".join(buf))
-    return out, cur_w
+            i += 1
+            continue
+        if ch == "|" and not in_code:
+            cells.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
 
 
-def _render_table(rows_raw: list[list[str]], width: int) -> list[RichLine]:
-    """Draw a clean Unicode box table (modeled on Silex cli_doc_markdown)."""
+def _parse_table_alignments(sep_line: str, num_cols: int) -> list[str]:
+    raw_cells = _split_table_cells(sep_line) if sep_line else []
+    aligns: list[str] = []
+    for ci in range(num_cols):
+        c = raw_cells[ci].strip() if ci < len(raw_cells) else ""
+        left = c.startswith(":")
+        right = c.endswith(":")
+        if left and right:
+            aligns.append("center")
+        elif right:
+            aligns.append("right")
+        else:
+            aligns.append("left")
+    return aligns
+
+
+def _allocate_table_col_widths(nat_widths: list[int], budget: int) -> list[int]:
+    """Water-filling column widths: short columns keep natural width, wide columns share remaining budget."""
+    num_cols = len(nat_widths)
+    if num_cols == 0:
+        return []
+    if sum(nat_widths) <= budget:
+        return list(nat_widths)
+
+    widths = [0] * num_cols
+    rem_budget = max(num_cols * 3, budget)
+    unfilled = list(range(num_cols))
+
+    while unfilled:
+        share = rem_budget / len(unfilled)
+        fitting = [ci for ci in unfilled if nat_widths[ci] <= share]
+        if not fitting:
+            break
+        for ci in fitting:
+            widths[ci] = nat_widths[ci]
+            rem_budget -= nat_widths[ci]
+        unfilled = [ci for ci in unfilled if ci not in fitting]
+
+    if unfilled:
+        min_each = min(6, max(3, rem_budget // len(unfilled)))
+        total_nat = sum(nat_widths[ci] for ci in unfilled) or len(unfilled)
+        for ci in unfilled:
+            w = max(min_each, int(rem_budget * nat_widths[ci] / total_nat))
+            widths[ci] = min(nat_widths[ci], w)
+
+        diff = budget - sum(widths)
+        while diff > 0:
+            growable = [ci for ci in unfilled if widths[ci] < nat_widths[ci]]
+            if not growable:
+                break
+            growable.sort(key=lambda ci: (nat_widths[ci] - widths[ci]), reverse=True)
+            for ci in growable:
+                if diff <= 0:
+                    break
+                widths[ci] += 1
+                diff -= 1
+        while diff < 0:
+            shrinkable = [ci for ci in unfilled if widths[ci] > 3] or [ci for ci in range(num_cols) if widths[ci] > 3]
+            if not shrinkable:
+                break
+            widest = max(shrinkable, key=lambda ci: widths[ci])
+            widths[widest] -= 1
+            diff += 1
+
+    return widths
+
+
+def _render_table_cards(parsed_rows: list[list[list[Span]]], width: int) -> list[RichLine]:
+    """Adaptive stacked card view when a wide multi-column table won't fit comfortably as a grid."""
+    headers = parsed_rows[0]
+    data_rows = parsed_rows[1:] if len(parsed_rows) > 1 else [parsed_rows[0]]
+    num_cols = len(headers)
+    out: list[RichLine] = []
+    bar_w = max(8, width - 2)
+
+    for ri, row in enumerate(data_rows, start=1):
+        title_txt = "".join(t for _, t in row[0]).strip() if row else ""
+        if num_cols >= 2 and title_txt:
+            hdr_pfx: list[Span] = [("table_border", "╭─ "), ("table_hdr", f"{ri}. ")]
+            wrapped_hdr = wrap_spans(
+                list(row[0]),
+                width,
+                first_prefix=hdr_pfx,
+                cont_prefix=[("table_border", "│ ")],
+                min_width=4,
+            )
+            if len(wrapped_hdr) == 1:
+                used = sum(_disp_width(t) for _, t in wrapped_hdr[0])
+                rem = max(0, width - used - 1)
+                if rem >= 2:
+                    _push_span(wrapped_hdr[0], "table_border", " " + "─" * (rem - 1))
+            out.extend(_emit_rich("table_row", wrapped_hdr))
+            start_ci = 1
+        else:
+            top = "╭" + "─" * bar_w
+            out.append(("table_border", top, [("table_border", top)]))
+            start_ci = 0
+
+        for ci in range(start_ci, num_cols):
+            val_spans = row[ci] if ci < len(row) else []
+            if not "".join(t for _, t in val_spans).strip():
+                continue
+            key_lbl = "".join(t for _, t in headers[ci]).strip() if ci < len(headers) else ""
+            first_p: list[Span] = (
+                [("table_border", "│ "), ("table_hdr", f"{key_lbl}: ")]
+                if key_lbl
+                else [("table_border", "│ ")]
+            )
+            wrapped_val = wrap_spans(
+                val_spans,
+                width,
+                first_prefix=first_p,
+                cont_prefix=[("table_border", "│   ")],
+                min_width=4,
+            )
+            out.extend(_emit_rich("table_row", wrapped_val))
+
+        bot = "╰" + "─" * min(bar_w, max(12, width - 2))
+        out.append(("table_border", bot, [("table_border", bot)]))
+    return out
+
+
+def _render_table(rows_raw: list[list[str]], width: int, *, sep_line: str = "") -> list[RichLine]:
+    """Draw a zero-truncation Unicode box table with multi-line cell wrapping (or stacked cards when cramped)."""
     num_cols = max((len(r) for r in rows_raw), default=0)
     if num_cols == 0:
         return []
 
+    aligns = _parse_table_alignments(sep_line, num_cols)
     parsed_rows: list[list[list[Span]]] = []
-    col_widths = [3] * num_cols
+    nat_widths = [3] * num_cols
     for ri, row in enumerate(rows_raw):
         base_st = "table_hdr" if ri == 0 else "body"
         parsed_r: list[list[Span]] = []
         for ci in range(num_cols):
-            raw_cell = row[ci] if ci < len(row) else ""
+            raw_cell = _BR_TAG_RE.sub("\n", row[ci] if ci < len(row) else "")
             sp = parse_inline_spans(raw_cell, base_st)
             parsed_r.append(sp)
-            w = sum(_disp_width(t) for _, t in sp)
-            if w > col_widths[ci]:
-                col_widths[ci] = min(32, w)
+            # Natural width is the widest explicit line inside the cell
+            cell_lines = "".join(t for _, t in sp).split("\n")
+            w = max((_disp_width(ln) for ln in cell_lines), default=0)
+            if w > nat_widths[ci]:
+                nat_widths[ci] = w
         parsed_rows.append(parsed_r)
 
-    # Fairly shrink widest columns if table exceeds available chat width
     overhead = 1 + num_cols * 3  # │ + (" " + col + " │") * N
-    budget = max(num_cols * 3, width - overhead)
-    while sum(col_widths) > budget:
-        widest = max(range(num_cols), key=lambda idx: col_widths[idx])
-        if col_widths[widest] <= 3:
-            break
-        col_widths[widest] -= 1
+    budget = width - overhead
+    # If the table won't fit naturally and a grid would crush average column width < 8, switch to stacked cards!
+    if num_cols >= 2 and sum(nat_widths) > max(0, budget) and budget < num_cols * 8:
+        return _render_table_cards(parsed_rows, width)
+
+    col_widths = _allocate_table_col_widths(nat_widths, max(num_cols * 3, budget))
+
+    # Wrap every cell cleanly to its allocated column width (zero truncation!)
+    wrapped_rows: list[list[list[list[Span]]]] = []
+    any_multiline_data = False
+    for ri, parsed_r in enumerate(parsed_rows):
+        wrow: list[list[list[Span]]] = []
+        row_h = 1
+        for ci in range(num_cols):
+            lines_sp = wrap_spans(parsed_r[ci], col_widths[ci], min_width=2)
+            wrow.append(lines_sp)
+            if len(lines_sp) > row_h:
+                row_h = len(lines_sp)
+        if ri > 0 and row_h > 1:
+            any_multiline_data = True
+        wrapped_rows.append(wrow)
 
     def _border(left: str, mid: str, right: str) -> RichLine:
         seg = left + mid.join("─" * (cw + 2) for cw in col_widths) + right
         return ("table_border", seg, [("table_border", seg)])
 
     out: list[RichLine] = [_border("┌", "┬", "┐")]
-    for ri, parsed_r in enumerate(parsed_rows):
-        line_spans: list[Span] = [("table_border", "│")]
-        for ci in range(num_cols):
-            clipped, cw = _clip_spans_to_width(parsed_r[ci], col_widths[ci])
-            pad_rem = max(0, col_widths[ci] - cw)
-            _push_span(line_spans, "body", " ")
-            for st, tx in clipped:
-                _push_span(line_spans, st, tx)
-            _push_span(line_spans, "body", " " * (pad_rem + 1))
-            _push_span(line_spans, "table_border", "│")
-        plain = "".join(t for _, t in line_spans)
-        out.append(("table_row", plain, line_spans))
-        if ri == 0 and len(parsed_rows) > 1:
+    for ri, wrow in enumerate(wrapped_rows):
+        row_h = max(len(cell_lines) for cell_lines in wrow)
+        for sub_i in range(row_h):
+            line_spans: list[Span] = [("table_border", "│")]
+            for ci in range(num_cols):
+                cell_line = wrow[ci][sub_i] if sub_i < len(wrow[ci]) else []
+                cw = sum(_disp_width(t) for _, t in cell_line)
+                pad_rem = max(0, col_widths[ci] - cw)
+                al = aligns[ci]
+                if al == "right":
+                    lpad, rpad = pad_rem + 1, 1
+                elif al == "center":
+                    lpad = pad_rem // 2 + 1
+                    rpad = pad_rem - (pad_rem // 2) + 1
+                else:
+                    lpad, rpad = 1, pad_rem + 1
+                _push_span(line_spans, "body", " " * lpad)
+                for st, tx in cell_line:
+                    _push_span(line_spans, st, tx)
+                _push_span(line_spans, "body", " " * rpad)
+                _push_span(line_spans, "table_border", "│")
+            plain = "".join(t for _, t in line_spans)
+            out.append(("table_row", plain, line_spans))
+        if ri == 0 and len(wrapped_rows) > 1:
+            out.append(_border("├", "┼", "┤"))
+        elif ri > 0 and ri + 1 < len(wrapped_rows) and any_multiline_data:
             out.append(_border("├", "┼", "┤"))
     out.append(_border("└", "┴", "┘"))
     return out
@@ -479,12 +638,13 @@ def _render_prose_lines(
 
         # Markdown pipe table
         if _is_table_row(trimmed) and i + 1 < n and _is_table_sep(raw_lines[i + 1].strip()):
+            sep_raw = raw_lines[i + 1].strip()
             tbl_rows = [_split_table_cells(trimmed)]
             j = i + 2
             while j < n and _is_table_row(raw_lines[j].strip()):
                 tbl_rows.append(_split_table_cells(raw_lines[j].strip()))
                 j += 1
-            out.extend(_render_table(tbl_rows, width))
+            out.extend(_render_table(tbl_rows, width, sep_line=sep_raw))
             i = j
             continue
 

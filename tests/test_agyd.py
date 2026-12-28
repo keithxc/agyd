@@ -1088,6 +1088,49 @@ def test_extended_keyboard_protocols_shift_enter_and_kitty_csi_u() -> None:
     assert read_term_event(FakeWin("\x1b[127;5u")) == ("KEY", "\x17")  # Ctrl+Backspace  # type: ignore[arg-type]
 
 
+def test_markdown_table_multiline_wrap_alignment_and_narrow_cards() -> None:
+    from agyd.markdown import _disp_width, render_markdown_document
+
+    md = (
+        "| 选项 | 做法 | 适用场景 |\n"
+        "| :--- | :--- | ---: |\n"
+        "| **方案 A（推荐，同仓双引擎）** | 第 1 层提 PR 进 `offline-deb`；第 2 层同仓加 `cix-build` 并支持 `a \\| b`<br>保留双入口 | 团队其他内核/驱动同事也想在 dev 分支直接复用同一套快打链路 |\n"
+        "| **方案 B（最小侵入）** | 第 1 层提 PR 进 `offline-deb`（补齐快打脚本） | 同事希望 `ubuntu-source` 仓严格只保留原厂结构 |\n"
+    )
+
+    # 1) Normal terminal width: zero truncation ("…"), uniform border width, multi-line cells + row divider
+    rows = render_markdown_document(md, width=108)
+    plains = [p for _, p, _ in rows]
+    joined = "\n".join(plains)
+    assert "…" not in joined
+    assert "保留双入口" in joined
+    assert "a | b" in joined
+    # Verify wrapped Chinese text retains every character with zero truncation
+    col2_flat = "".join(p.split("│")[3].strip() for p in plains if p.startswith("│"))
+    assert "严格只保留原厂结构" in col2_flat
+    assert "直接复用同一套快打链路" in col2_flat
+    assert "<br>" not in joined
+    # Every line in the box table must align to the exact same display column width <= 108
+    widths = {_disp_width(p) for p in plains}
+    assert len(widths) == 1 and next(iter(widths)) <= 108
+    # Multi-line rows get an internal separator between data rows (at least 2 ┼ rows: header + between A & B)
+    assert sum(1 for p in plains if "┼" in p) == 2
+
+    # 2) Very narrow width with many columns automatically degrades to stacked cards with zero truncation
+    wide_md = (
+        "| Col1 | Col2 | Col3 | Col4 | Col5 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| Alpha | First long explanation | Second detail | Third note | Final status ok |\n"
+    )
+    card_rows = render_markdown_document(wide_md, width=40)
+    card_text = "\n".join(p for _, p, _ in card_rows)
+    assert "╭─" in card_text and "╰─" in card_text
+    assert "First long explanation" in card_text and "Final status ok" in card_text
+    assert "…" not in card_text
+    assert all(_disp_width(p) <= 40 for _, p, _ in card_rows)
+
+
+
 
 
 
