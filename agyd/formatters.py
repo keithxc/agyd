@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import functools
+import re
 import unicodedata
+from datetime import datetime, timezone
 from typing import Any
 
 from .i18n import tr
@@ -63,6 +66,63 @@ def wrap_cjk(text: str, max_cols: int) -> list[str]:
                 cols += w
         result.append("".join(buf))
     return result or [""]
+
+
+_FRAC_SEC_RE = re.compile(r"\.(\d{6})\d+")
+
+
+@functools.lru_cache(maxsize=512)
+def _parse_iso_utc(raw: str) -> datetime | None:
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    s = _FRAC_SEC_RE.sub(r".\1", s)
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def format_relative_age(raw: Any, *, now: datetime | None = None) -> str:
+    """Format an ISO-8601 timestamp or Unix epoch as compact Desktop-style age (12s, 4min, 3h, 6d, 2mo, 1y)."""
+    dt: datetime | None = None
+    if isinstance(raw, (int, float)):
+        ts = float(raw)
+        if ts > 1e12:
+            ts /= 1000.0
+        if ts <= 0:
+            return ""
+        try:
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return ""
+    elif isinstance(raw, str):
+        dt = _parse_iso_utc(raw)
+    if dt is None:
+        return ""
+    ref = now if now is not None else datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    else:
+        ref = ref.astimezone(timezone.utc)
+    secs = max(0, int((ref - dt).total_seconds()))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}min"
+    if secs < 86400:
+        return f"{secs // 3600}h"
+    days = secs // 86400
+    if days < 30:
+        return f"{days}d"
+    if days < 365:
+        return f"{days // 30}mo"
+    return f"{days // 365}y"
 
 
 def format_question_answers(

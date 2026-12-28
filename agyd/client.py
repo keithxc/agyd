@@ -155,6 +155,25 @@ class AgydClient:
             body["model"] = model
         return self._request_json("POST", f"api/v1/agy/conversations/{escaped}/send", body=body, timeout=25.0)
 
+    def answer_question(
+        self,
+        conv_id: str,
+        *,
+        answer: str = "",
+        handoff_to_desktop: bool = False,
+        model: str = "",
+    ) -> dict[str, Any]:
+        escaped = urllib.parse.quote(conv_id, safe="")
+        body: dict[str, Any] = {"answer": answer, "handoff_to_desktop": bool(handoff_to_desktop)}
+        try:
+            return self._request_json(
+                "POST", f"api/v1/agy/conversations/{escaped}/answer-question", body=body, timeout=25.0
+            )
+        except AgydAPIError as exc:
+            if exc.status_code == 404 and not handoff_to_desktop and answer.strip():
+                return self.send_message(conv_id, answer, model=model)
+            raise
+
     def create_conversation(
         self,
         prompt: str,

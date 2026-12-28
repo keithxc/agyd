@@ -832,7 +832,18 @@ class AgydTUI:
         """Dismiss the interactive question UI immediately and dispatch the formatted answer."""
         if not answer_text.strip():
             return
+        handoff = answer_text == "__AGYD_HANDOFF_DESKTOP__"
         q_key = self.mark_question_answered(q)
+        if handoff:
+            cid = self.active_id
+            def _handoff_job() -> None:
+                try:
+                    self.client.answer_question(cid, handoff_to_desktop=True)
+                    self.events.put(("toast", tr("tui.toast.q_handoff")))
+                except Exception as exc:
+                    self.events.put(("sent_err", (str(exc), q_key, None)))
+            threading.Thread(target=_handoff_job, daemon=True).start()
+            return
         self._async_send(
             answer_text,
             immediate=self.is_running,
@@ -872,8 +883,12 @@ class AgydTUI:
 
         def _job() -> None:
             try:
-                self.client.send_message(cid, text, model=model)
-                self.events.put(("sent_ok", (cid, immediate, from_question)))
+                if from_question:
+                    res = self.client.answer_question(cid, answer=text, model=model)
+                else:
+                    res = self.client.send_message(cid, text, model=model)
+                blocking = bool(isinstance(res, dict) and res.get("desktop_question_blocking"))
+                self.events.put(("sent_ok", (cid, immediate, from_question, blocking)))
             except Exception as exc:
                 self.events.put(("sent_err", (str(exc), dismissed_q, dismissed_fb)))
 
@@ -1053,7 +1068,10 @@ class AgydTUI:
             elif kind == "sse":
                 self._apply_sse(*payload)
             elif kind == "sent_ok":
-                if len(payload) == 3:
+                blocking = False
+                if len(payload) == 4:
+                    _, immediate, from_question, blocking = payload
+                elif len(payload) == 3:
                     _, immediate, from_question = payload
                 else:
                     _, immediate = payload
@@ -1061,7 +1079,9 @@ class AgydTUI:
                 for m in self.messages:
                     if m.get("_optimistic"):
                         m["time_label"] = tr("tui.sent_now") if immediate else tr("tui.sent")
-                if from_question:
+                if blocking:
+                    self._set_toast(tr("tui.toast.q_desktop_blocking"), 6.0)
+                elif from_question:
                     self._set_toast(tr("tui.toast.q_submitted"), 4.5)
                 else:
                     self._set_toast(tr("tui.toast.injected") if immediate else tr("tui.toast.sent_desktop"), 2.5)

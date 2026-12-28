@@ -783,11 +783,16 @@ def run_folder_project_modal(stdscr: curses.window, start_dir: Path | None = Non
                 return (str(p), pname or p.name, create_dir)
 
 
+HANDOFF_TO_DESKTOP_SENTINEL = "__AGYD_HANDOFF_DESKTOP__"
+
+
 def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | None:
     """Interactive ask_question single/multi-select + custom Other input modal with mouse support."""
     questions = payload.get("questions") or []
     if not questions:
         return None
+    interactive = bool(payload.get("interactive"))
+    desktop_blocking = bool(payload.get("desktop_blocking"))
     q_idx = 0
     opt_idx = 0
     selections: dict[int, list[str]] = {}
@@ -801,12 +806,24 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
         total_rows = len(opts) + 1
         opt_idx = min(opt_idx, total_rows - 1)
 
+        answered_count = sum(
+            1 for i in range(len(questions))
+            if selections.get(i) or (custom_inputs.get(i) or "").strip()
+        )
         title = tr("pop.ask.title", cur=q_idx + 1, total=len(questions), mode=tr("pop.ask.multi") if multi else tr("pop.ask.single"))
-        footer = tr("pop.ask.footer")
-        win, my, mx = _make_modal(stdscr, 0.74, 0.80, title, footer, border_pair=P_CYAN)
+        if len(questions) > 1:
+            title += f" [{answered_count}/{len(questions)}]"
+        footer = tr("pop.ask.footer_live") if interactive else tr("pop.ask.footer")
+        win, my, mx = _make_modal(stdscr, 0.76, 0.82, title, footer, border_pair=P_CYAN if not desktop_blocking else P_AMBER)
         mh, mw = win.getmaxyx()
 
         row = 2
+        if interactive:
+            _safe_addstr(win, row, 2, truncate_width(tr("pop.ask.live_hint"), mw - 5), curses.color_pair(P_GREEN))
+            row += 1
+        elif desktop_blocking:
+            _safe_addstr(win, row, 2, truncate_width(tr("pop.ask.desktop_hint"), mw - 5), curses.color_pair(P_AMBER) | curses.A_BOLD)
+            row += 1
         for wl in wrap_cjk(str(q.get("question") or ""), mw - 5):
             if row < mh - 5:
                 _safe_addstr(win, row, 2, wl, curses.A_BOLD)
@@ -841,6 +858,8 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
             q_btn_defs.append(("prev", tr("pop.ask.prev"), P_BTN_ALWAYS))
         if q_idx + 1 < len(questions):
             q_btn_defs.append(("next", tr("pop.ask.next"), P_BTN_ALWAYS))
+        if interactive:
+            q_btn_defs.append(("desktop", tr("pop.ask.desktop"), P_BTN_ALWAYS))
         q_btn_defs.append(("cancel", tr("pop.cancel"), P_BTN_DENY))
         for qbid, qblbl, qbpair in q_btn_defs:
             qbw = display_width(qblbl)
@@ -874,6 +893,8 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
                             elif qbid == "next" and q_idx + 1 < len(questions):
                                 q_idx += 1
                                 opt_idx = 0
+                            elif qbid == "desktop" and interactive:
+                                return HANDOFF_TO_DESKTOP_SENTINEL
                             elif qbid == "cancel":
                                 return None
                     continue
@@ -939,6 +960,8 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
             ans = format_question_answers(questions, selections, custom_inputs)
             if ans:
                 return ans
+        elif key in ("d", "D") and interactive:
+            return HANDOFF_TO_DESKTOP_SENTINEL
 
 
 def _draw_modal_spans(win: curses.window, y: int, x: int, max_w: int, spans: list[tuple[str, str]]) -> None:

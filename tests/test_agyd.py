@@ -975,6 +975,75 @@ def test_i18n_catalog_parity_and_english_default(tmp_path: Path) -> None:
         set_lang(prev)
 
 
+def test_agyd_submit_question_answer_uses_answer_question_and_handles_blocking() -> None:
+    from agyd.config import AgydConfig
+    from agyd.tui import AgydTUI
+
+    calls: list[tuple[str, dict]] = []
+
+    class DummyClient:
+        config = AgydConfig()
+
+        def answer_question(self, cid: str, *, answer: str = "", handoff_to_desktop: bool = False, model: str = "") -> dict:
+            calls.append(("answer_question", {"cid": cid, "answer": answer, "handoff": handoff_to_desktop}))
+            if handoff_to_desktop:
+                return {"ok": True, "handoff_to_desktop": True}
+            return {"ok": True, "desktop_question_blocking": answer == "blocked-case"}
+
+        def send_message(self, cid: str, prompt: str, **kw) -> dict:
+            calls.append(("send_message", {"cid": cid, "prompt": prompt}))
+            return {"ok": True}
+
+    app = AgydTUI(DummyClient())
+    app.active_id = "conv-q-1"
+    q = {
+        "step_index": 10,
+        "answered": False,
+        "interactive": True,
+        "questions": [
+            {"question": "Q1", "options": ["A", "B"], "is_multi_select": False},
+            {"question": "Q2", "options": ["C", "D"], "is_multi_select": True},
+        ],
+    }
+    app.active_question = dict(q)
+    app.submit_question_answer(q, "__AGYD_HANDOFF_DESKTOP__")
+    import time
+    deadline = time.monotonic() + 2.0
+    while not any(c[0] == "answer_question" and c[1]["handoff"] for c in calls) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert any(c[0] == "answer_question" and c[1]["handoff"] is True for c in calls)
+
+    app.submit_question_answer(q, "blocked-case")
+    deadline = time.monotonic() + 2.0
+    while app.events.empty() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    app._drain_events()
+    assert any(c[0] == "answer_question" and c[1]["answer"] == "blocked-case" for c in calls)
+    assert "桌面" in app.toast or "Desktop" in app.toast
+
+
+def test_format_relative_age_desktop_style() -> None:
+    from datetime import datetime, timezone
+
+    from agyd.formatters import format_relative_age
+
+    now = datetime(2026, 12, 28, 1, 25, 0, tzinfo=timezone.utc)
+    assert format_relative_age("2026-12-28T01:25:05Z", now=now) == "0s"
+    assert format_relative_age("2026-12-28T01:24:48.123456789Z", now=now) == "11s"
+    assert format_relative_age("2026-12-28T01:24:48Z", now=now) == "12s"
+    assert format_relative_age("2026-12-28T01:20:59Z", now=now) == "4min"
+    assert format_relative_age("2026-12-28T09:20:00+08:00", now=now) == "5min"
+    assert format_relative_age("2026-12-27T17:04:03.415121Z", now=now) == "8h"
+    assert format_relative_age("2026-12-22T01:00:00Z", now=now) == "6d"
+    assert format_relative_age("2026-10-20T00:00:00Z", now=now) == "2mo"
+    assert format_relative_age("2025-11-01T00:00:00Z", now=now) == "1y"
+    assert format_relative_age(now.timestamp() - 95, now=now) == "1min"
+    assert format_relative_age("", now=now) == ""
+    assert format_relative_age("not-a-timestamp", now=now) == ""
+
+
+
+
 
 
 

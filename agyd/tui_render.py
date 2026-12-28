@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import curses
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from . import __version__
-from .formatters import display_width, render_chat_rows, truncate_width
+from .formatters import display_width, format_relative_age, render_chat_rows, truncate_width
 from .i18n import tr
 from .theme import (
     P_ACCENT,
@@ -150,7 +151,11 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
 
     # Hide left sidebar automatically during Select Mode so mouse drag-selection stays 100% clean!
     effective_sidebar = app.show_sidebar and not app.select_mode
-    sidebar_w = 32 if (effective_sidebar and w >= 88) else (26 if (effective_sidebar and w >= 70) else 0)
+    sidebar_w = (
+        36
+        if (effective_sidebar and w >= 116)
+        else (32 if (effective_sidebar and w >= 88) else (26 if (effective_sidebar and w >= 70) else 0))
+    )
     chat_x = sidebar_w + (1 if sidebar_w else 0)
     chat_w = max(20, w - chat_x)
     app.layout_info = {
@@ -221,6 +226,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             app.sidebar_scroll = 0
             _safe_addstr(stdscr, tree_top + 1, 1, tr("ui.side.empty"), curses.color_pair(P_MUTED))
 
+        now_utc = datetime.now(timezone.utc)
         for idx_row in range(vis_rows):
             ri = app.sidebar_scroll + idx_row
             if ri >= total_rows:
@@ -272,26 +278,44 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                 ws_tag = f"[{conv.get('workspace_label')}] " if (item.get("group_id") == "__pinned__" and conv.get("workspace_label")) else ""
                 is_archived = bool(conv.get("archived"))
                 done_suffix = tr("ui.side.done_tag") if is_unread_done else (tr("ui.side.arc_tag") if is_archived else "")
+                age_txt = format_relative_age(conv.get("updated_at") or "", now=now_utc)
+                age_w = display_width(age_txt)
+                show_age = bool(age_txt) and (sidebar_w >= 24)
+                title_budget = (sidebar_w - 2 - age_w) if show_age else (sidebar_w - 1)
                 raw_lbl = f"   {prefix} {ws_tag}{conv.get('title') or cid[:8]}{done_suffix}"
-                line_txt = truncate_width(raw_lbl, sidebar_w - 1)
-                padded = line_txt + " " * max(0, sidebar_w - 1 - display_width(line_txt))
+                line_txt = truncate_width(raw_lbl, max(8, title_budget))
                 is_cur = cid == app.active_id
 
                 if is_sel:
                     attr = curses.color_pair(P_SEL_ROW) | curses.A_BOLD
+                    age_attr = curses.color_pair(P_SEL_ROW)
                 elif is_cur:
                     attr = curses.color_pair(P_ACTIVE_ROW) | curses.A_BOLD
+                    age_attr = curses.color_pair(P_ACTIVE_ROW)
                 elif apr > 0:
                     attr = curses.color_pair(P_AMBER) | curses.A_BOLD
+                    age_attr = curses.color_pair(P_MUTED)
                 elif is_unread_done:
                     attr = curses.color_pair(P_CYAN) | curses.A_BOLD
+                    age_attr = curses.color_pair(P_MUTED)
                 elif conv.get("is_running"):
                     attr = curses.color_pair(P_GREEN)
+                    age_attr = curses.color_pair(P_MUTED)
                 elif is_archived:
                     attr = curses.color_pair(P_MUTED)
+                    age_attr = curses.color_pair(P_MUTED)
                 else:
                     attr = curses.color_pair(P_NORMAL)
-                _safe_addstr(stdscr, row_y, 0, padded, attr)
+                    age_attr = curses.color_pair(P_MUTED)
+
+                if show_age:
+                    left_w = display_width(line_txt)
+                    gap_w = max(1, (sidebar_w - 1) - left_w - age_w)
+                    _safe_addstr(stdscr, row_y, 0, line_txt + (" " * gap_w), attr)
+                    _safe_addstr(stdscr, row_y, left_w + gap_w, age_txt + " ", age_attr)
+                else:
+                    padded = line_txt + " " * max(0, sidebar_w - display_width(line_txt))
+                    _safe_addstr(stdscr, row_y, 0, padded, attr)
                 _add_hit(app, row_y, 0, sidebar_w - 1, "select_conv", (ri, cid))
 
     # ── 3) Interactive Expandable TODO Checklist Widget ──
