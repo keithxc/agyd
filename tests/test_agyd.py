@@ -1042,6 +1042,53 @@ def test_format_relative_age_desktop_style() -> None:
     assert format_relative_age("not-a-timestamp", now=now) == ""
 
 
+def test_extended_keyboard_protocols_shift_enter_and_kitty_csi_u() -> None:
+    import curses
+
+    from agyd.tui_popups import read_term_event
+
+    class FakeWin:
+        def __init__(self, seq: str) -> None:
+            self.seq = list(seq)
+
+        def get_wch(self) -> str:
+            if not self.seq:
+                raise curses.error()
+            return self.seq.pop(0)
+
+        def nodelay(self, flag: bool) -> None:
+            pass
+
+        def timeout(self, ms: int) -> None:
+            pass
+
+    # Kitty CSI-u & xterm modifyOtherKeys Shift+Enter (including NumLock=128 / CapsLock=64 / KP_Enter)
+    assert read_term_event(FakeWin("\x1b[13;2u")) == ("SHIFT_ENTER", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[13;130u")) == ("SHIFT_ENTER", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[13;66u")) == ("SHIFT_ENTER", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[57414;2u")) == ("SHIFT_ENTER", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[27;2;13~")) == ("SHIFT_ENTER", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[13;2:3u")) == ("NONE", None)  # key release ignored  # type: ignore[arg-type]
+
+    # Ctrl+Enter, Alt+Enter, plain Enter
+    assert read_term_event(FakeWin("\x1b[13;5u")) == ("CTRL_ENTER", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[27;5;13~")) == ("CTRL_ENTER", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[13;3u")) == ("ALT_ENTER", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[27;3;13~")) == ("ALT_ENTER", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[13u")) == ("KEY", "\r")  # type: ignore[arg-type]
+
+    # Kitty flags=1 disambiguated Esc, Ctrl+letter, Shift+Space, Backspace
+    assert read_term_event(FakeWin("\x1b[27u")) == ("ESC", None)  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[113;5u")) == ("KEY", "\x11")  # Ctrl+Q  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[99;5u")) == ("KEY", "\x03")  # Ctrl+C  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[106;5u")) == ("KEY", "\n")  # Ctrl+J  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[27;5;113~")) == ("KEY", "\x11")  # xterm Ctrl+Q  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[32;2u")) == ("KEY", " ")  # Shift+Space  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[97:65;2u")) == ("KEY", "A")  # shifted codepoint  # type: ignore[arg-type]
+    assert read_term_event(FakeWin("\x1b[127;5u")) == ("KEY", "\x17")  # Ctrl+Backspace  # type: ignore[arg-type]
+
+
+
 
 
 

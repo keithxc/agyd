@@ -55,6 +55,8 @@ from .tui_render import render_tui
 
 _BRACKETED_PASTE_ON = "\x1b[?2004h"
 _BRACKETED_PASTE_OFF = "\x1b[?2004l"
+_EXT_KEYS_ON = "\x1b[>4;2m\x1b[>1u"
+_EXT_KEYS_OFF = "\x1b[<u\x1b[>4;0m"
 _MOUSE_ON_SEQ = "\x1b[?1000h\x1b[?1006h"
 _MOUSE_OFF_SEQ = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
 
@@ -1180,7 +1182,7 @@ class AgydTUI:
             stdscr.keypad(True)
             stdscr.timeout(90)
             stdscr.refresh()
-            sys.stdout.write(_BRACKETED_PASTE_ON + _MOUSE_ON_SEQ)
+            sys.stdout.write(_BRACKETED_PASTE_ON + _EXT_KEYS_ON + _MOUSE_ON_SEQ)
             sys.stdout.flush()
             self._async_fetch_list(self.initial_conv_id)
 
@@ -1196,7 +1198,7 @@ class AgydTUI:
                 self._handle_event(stdscr, ev, val)
         finally:
             try:
-                sys.stdout.write(_BRACKETED_PASTE_OFF + _MOUSE_OFF_SEQ + "\x1b]0;agyd\x07")
+                sys.stdout.write(_BRACKETED_PASTE_OFF + _EXT_KEYS_OFF + _MOUSE_OFF_SEQ + "\x1b]0;agyd\x07")
                 sys.stdout.flush()
             except Exception:
                 pass

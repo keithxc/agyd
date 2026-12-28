@@ -34,6 +34,60 @@ WHEEL_DOWN = getattr(curses, "BUTTON5_PRESSED", 0x200000)
 LEFT_CLICK = curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_DOUBLE_CLICKED
 
 _SGR_MOUSE_RE = re.compile(r"^<(\d+);(\d+);(\d+)([Mm])$")
+_KITTY_CSI_U_RE = re.compile(r"^(\d+)(?::(\d+))?(?::\d+)*(?:;(\d+)(?::(\d+))?)?u$")
+_XTERM_MOD_KEY_RE = re.compile(r"^27;(\d+);(\d+)~$")
+
+
+def _decode_extended_key(cp: int, mod_raw: int, *, shifted_cp: int | None = None) -> tuple[str, Any]:
+    """Normalize Kitty CSI-u and xterm modifyOtherKeys sequences into agyd term events."""
+    mods = max(0, mod_raw - 1) & ~0xC0  # strip CapsLock (64) and NumLock (128)
+    shift = bool(mods & 1)
+    alt = bool(mods & 2)
+    ctrl = bool(mods & 4)
+    super_mod = bool(mods & 8)
+
+    if cp in (13, 57414):  # Enter / Keypad Enter
+        if ctrl and not alt and not super_mod:
+            return ("CTRL_ENTER", None)
+        if alt and not ctrl and not super_mod:
+            return ("ALT_ENTER", None)
+        if shift and not ctrl and not alt and not super_mod:
+            return ("SHIFT_ENTER", None)
+        if mods == 0:
+            return ("KEY", "\r")
+        return ("SHIFT_ENTER", None)
+
+    if cp == 27:  # Plain Esc arrives as CSI 27 u under Kitty flags=1
+        return ("ESC", None)
+
+    if cp == 9:  # Tab
+        return ("KEY", "\t")
+
+    if cp in (127, 8):  # Backspace
+        if ctrl or alt:
+            return ("KEY", "\x17")
+        return ("KEY", curses.KEY_BACKSPACE)
+
+    if ctrl and not alt and not super_mod:
+        if 97 <= cp <= 122:  # Ctrl+a..z -> \x01..\x1a
+            return ("KEY", chr(cp - 96))
+        if 65 <= cp <= 90:  # Ctrl+A..Z -> \x01..\x1a
+            return ("KEY", chr(cp - 64))
+        if cp == 91:  # Ctrl+[ -> Esc
+            return ("ESC", None)
+        if 92 <= cp <= 95:
+            return ("KEY", chr(cp - 64))
+        return ("NONE", None)
+
+    if not ctrl and not alt and not super_mod and 32 <= cp < 0xE000:
+        if shift and shifted_cp is not None and 32 <= shifted_cp < 0xE000:
+            return ("KEY", chr(shifted_cp))
+        ch = chr(cp)
+        if shift and "a" <= ch <= "z":
+            ch = ch.upper()
+        return ("KEY", ch)
+
+    return ("NONE", None)
 
 
 def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[str, Any]:
@@ -76,8 +130,11 @@ def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[s
             return ("ESC", None)
         if ch1 in ("\r", "\n"):
             return ("ALT_ENTER", None)
+        if ch1 in ("\x7f", "\b"):
+            return ("KEY", "\x17")
         if ch1 == "O":
             # SS3 function keys (e.g. \x1bOP=F1, \x1bOQ=F2, \x1bOR=F3) when raw/nodelay catches them
+            win.timeout(20)
             try:
                 ch2 = win.get_wch()
             except curses.error:
@@ -89,6 +146,8 @@ def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[s
         if ch1 != "[":
             return ("NONE", None)
 
+        # Allow brief SSH jitter while finishing an in-progress CSI sequence
+        win.timeout(20)
         seq: list[str] = []
         for _ in range(32):
             try:
@@ -149,14 +208,47 @@ def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[s
                     pasted.append(pc)
             return ("PASTE", "".join(pasted))
 
-        if code in ("13;2u", "27;2;13~"):
-            return ("SHIFT_ENTER", None)
-        if code in ("13;5u", "27;5;13~"):
-            return ("CTRL_ENTER", None)
+        km = _KITTY_CSI_U_RE.match(code)
+        if km:
+            ev_type = int(km.group(4)) if km.group(4) else 1
+            if ev_type == 3:  # ignore key-release events
+                return ("NONE", None)
+            cp = int(km.group(1))
+            shifted_cp = int(km.group(2)) if km.group(2) else None
+            mod_raw = int(km.group(3)) if km.group(3) else 1
+            return _decode_extended_key(cp, mod_raw, shifted_cp=shifted_cp)
+
+        xm = _XTERM_MOD_KEY_RE.match(code)
+        if xm:
+            mod_raw = int(xm.group(1))
+            cp = int(xm.group(2))
+            return _decode_extended_key(cp, mod_raw)
+
         if code == "1;3A":
             return ("ALT_UP", None)
         if code == "1;3B":
             return ("ALT_DOWN", None)
+        csi_nav = {
+            "A": curses.KEY_UP,
+            "B": curses.KEY_DOWN,
+            "C": curses.KEY_RIGHT,
+            "D": curses.KEY_LEFT,
+            "H": curses.KEY_HOME,
+            "F": curses.KEY_END,
+            "1~": curses.KEY_HOME,
+            "3~": curses.KEY_DC,
+            "4~": curses.KEY_END,
+            "5~": curses.KEY_PPAGE,
+            "6~": curses.KEY_NPAGE,
+            "7~": curses.KEY_HOME,
+            "8~": curses.KEY_END,
+            "11~": curses.KEY_F1,
+            "12~": curses.KEY_F2,
+            "13~": curses.KEY_F3,
+            "14~": curses.KEY_F4,
+        }
+        if code in csi_nav:
+            return ("KEY", csi_nav[code])
         return ("NONE", None)
     finally:
         win.nodelay(False)
