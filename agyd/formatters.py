@@ -247,9 +247,11 @@ def render_chat_rows(
                 )
             for art in arts:
                 fname = str(art.get("filename") or "artifact.md")
+                art_path = str(art.get("path") or "").strip()
                 req_fb = bool(art.get("request_feedback"))
                 badge = tr("fmt.art_pending") if req_fb else tr("fmt.art_preview")
-                _emit_flat("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w))
+                art_tag = f"artifact:{art_path}" if art_path else "artifact"
+                _emit_flat(art_tag, truncate_width(f"  📄 {fname}{badge}", inner_w))
             continue
         date_lbl = str(msg.get("date_label") or "")
         if date_lbl and date_lbl != last_date:
@@ -328,9 +330,11 @@ def render_chat_rows(
 
         for art in msg.get("artifacts") or []:
             fname = str(art.get("filename") or "artifact.md")
+            art_path = str(art.get("path") or "").strip()
             req_fb = bool(art.get("request_feedback"))
             badge = tr("fmt.art_pending") if req_fb else tr("fmt.art_preview")
-            _emit_flat("artifact", truncate_width(f"  📄 {fname}{badge}", inner_w))
+            art_tag = f"artifact:{art_path}" if art_path else "artifact"
+            _emit_flat(art_tag, truncate_width(f"  📄 {fname}{badge}", inner_w))
             if art.get("summary"):
                 _emit_flat("muted", truncate_width(f"     {art['summary']}", inner_w))
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
@@ -37,7 +38,7 @@ _TASK_RE = re.compile(r"^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$")
 _UL_RE = re.compile(r"^(\s*)[-*+•]\s+(.*)$")
 _OL_RE = re.compile(r"^(\s*)(\d+)\.\s+(.*)$")
 _QUOTE_RE = re.compile(r"^>\s?(.*)$")
-_MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+_MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))\)")
 ImageRenderer = Callable[[str, str, int], list[RichLine]]
 
 _CODE_KEYWORDS = frozenset(
@@ -82,9 +83,36 @@ def _push_span(dst: list[Span], style: str, text: str) -> None:
         dst.append((style, text))
 
 
+def extract_local_file_path(url: str) -> str:
+    """Decode `file://...`, Hub `*-file://open?path=...`, or plain local paths into a clean path."""
+    raw = (url or "").strip()
+    if not raw or raw.startswith(("http://", "https://", "mailto:", "conversation://")):
+        return ""
+    if raw.startswith("file://"):
+        path_s = urllib.parse.unquote(raw[7:])
+        return path_s.split("#", 1)[0].split("?", 1)[0].strip()
+    if "://" in raw:
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+            qs = urllib.parse.parse_qs(parsed.query)
+            p_vals = qs.get("path") or qs.get("file") or []
+            if p_vals and p_vals[0].strip():
+                return p_vals[0].split("#", 1)[0].strip()
+        except Exception:
+            return ""
+        return ""
+    return raw.split("#", 1)[0].split("?", 1)[0].strip()
+
+
+def _is_markdown_target(url: str) -> bool:
+    """Return True when a Markdown link target points to a local/artifact `.md` document."""
+    cleaned = extract_local_file_path(url)
+    return bool(cleaned and cleaned.lower().endswith((".md", ".markdown")))
+
+
 def _combine_style(base: str, mod: str) -> str:
     """Merge inline emphasis with block base style while keeping curses lookup simple."""
-    if mod in ("ic", "file", "link", "strike", "highlight", "muted"):
+    if mod in ("ic", "file", "link", "strike", "highlight", "muted") or mod.startswith("md_file:"):
         return mod
     if mod == "bold":
         if base in ("heading_h1", "heading_h2", "heading_h3", "bold"):
@@ -129,8 +157,12 @@ def parse_inline_spans(text: str, base_style: str = "body", _depth: int = 0) -> 
                     if is_img:
                         shown = label or Path(url).name or "image"
                         _push_span(out, "muted", f"[IMG: {shown}]")
-                    elif url.startswith("file://"):
-                        short_path = url[7:].split("#", 1)[0]
+                    elif _is_markdown_target(url):
+                        clean_md = extract_local_file_path(url)
+                        shown = label or Path(clean_md).name or clean_md
+                        _push_span(out, f"md_file:{clean_md}", shown)
+                    elif url.startswith("file://") or ("://" in url and extract_local_file_path(url)):
+                        short_path = extract_local_file_path(url)
                         shown = label or Path(short_path).name or short_path
                         _push_span(out, "file", shown)
                     elif url.startswith(("http://", "https://")):
@@ -615,8 +647,8 @@ _FENCE_RE = re.compile(r"^\s*(?:```|~~~)\s*([a-zA-Z0-9_+-]*)\s*$")
 
 
 def _extract_images_on_line(raw: str) -> list[tuple[str, str]]:
-    """Extract `(alt, url)` pairs from Markdown image embeds `![alt](url)`."""
-    return [(m.group(1).strip(), m.group(2).strip()) for m in _MD_IMG_RE.finditer(raw or "")]
+    """Extract `(alt, url)` pairs from Markdown image embeds `![alt](url)` or `![alt](<url>)`."""
+    return [(m.group(1).strip(), (m.group(2) or m.group(3) or "").strip()) for m in _MD_IMG_RE.finditer(raw or "")]
 
 
 def _render_prose_lines(
@@ -680,6 +712,10 @@ def _render_prose_lines(
                 qlines.append(qm.group(1) if qm else "")
                 i += 1
             out.extend(_render_quote_lines(qlines, width))
+            if image_renderer is not None:
+                for ql in qlines:
+                    for alt, img_url in _extract_images_on_line(ql):
+                        out.extend(image_renderer(img_url, alt, width))
             continue
 
         # Task checklist item: - [x] / - [ ]
@@ -693,6 +729,9 @@ def _render_prose_lines(
             cont_p: list[Span] = [("body", " " * (indent_n + 2))]
             sp = parse_inline_spans(body_txt, "strike" if done else "body")
             out.extend(_emit_rich("body", wrap_spans(sp, width, first_prefix=first_p, cont_prefix=cont_p)))
+            if image_renderer is not None:
+                for alt, img_url in _extract_images_on_line(body_txt):
+                    out.extend(image_renderer(img_url, alt, width))
             i += 1
             continue
 
@@ -707,6 +746,9 @@ def _render_prose_lines(
             cont_p = [("body", " " * (indent_n + 2))]
             sp = parse_inline_spans(body_txt, "body")
             out.extend(_emit_rich("body", wrap_spans(sp, width, first_prefix=first_p, cont_prefix=cont_p)))
+            if image_renderer is not None:
+                for alt, img_url in _extract_images_on_line(body_txt):
+                    out.extend(image_renderer(img_url, alt, width))
             i += 1
             continue
 
@@ -721,6 +763,23 @@ def _render_prose_lines(
             cont_p = [("body", " " * (indent_n + len(num_s)))]
             sp = parse_inline_spans(body_txt, "body")
             out.extend(_emit_rich("body", wrap_spans(sp, width, first_prefix=first_p, cont_prefix=cont_p)))
+            if image_renderer is not None:
+                for alt, img_url in _extract_images_on_line(body_txt):
+                    out.extend(image_renderer(img_url, alt, width))
+            i += 1
+            continue
+
+        # Carousel slide separator HTML comment
+        if trimmed == "<!-- slide -->":
+            rule = "─" * min(width, 40)
+            out.append(("muted", rule, [("muted", rule)]))
+            i += 1
+            continue
+
+        # Pure standalone image line: render directly via image_renderer without redundant `[IMG: ...]` stub
+        if image_renderer is not None and _MD_IMG_RE.fullmatch(trimmed):
+            for alt, img_url in _extract_images_on_line(trimmed):
+                out.extend(image_renderer(img_url, alt, width))
             i += 1
             continue
 
@@ -790,7 +849,16 @@ def render_markdown_document(
             out.extend(_render_prose_lines(prose_buf, width, image_renderer=image_renderer))
             prose_buf.clear()
 
+    in_carousel = False
     for ln in lines:
+        s_ln = ln.strip()
+        # Unwrap Antigravity ````carousel ... ```` blocks so embedded images render instead of raw code text
+        if not in_fence and not in_carousel and s_ln.startswith("````") and s_ln[4:].strip().lower() == "carousel":
+            in_carousel = True
+            continue
+        if not in_fence and in_carousel and s_ln == "````":
+            in_carousel = False
+            continue
         fm = _FENCE_RE.match(ln)
         if fm:
             if not in_fence:

@@ -27,7 +27,20 @@ from .projects import (
     read_desktop_permission_preset,
     scan_local_projects,
 )
+from .term_gfx import (
+    TerminalGraphicsCaps,
+    detect_terminal_graphics,
+    encode_erase_rects,
+    encode_iterm2_place,
+    encode_kitty_clear,
+    encode_kitty_place,
+    encode_kitty_transmit,
+    encode_sixel_place,
+    fit_image_cells,
+    prepare_png_bytes,
+)
 from .theme import apply_theme, detect_neovim_theme
+from .transcript import load_transcript_page_before, merge_hub_with_local_transcript
 from .tui_actions import (
     action_add_project,
     action_approval,
@@ -38,6 +51,7 @@ from .tui_actions import (
     action_diff,
     action_filter_sidebar,
     action_new_conversation,
+    action_open_markdown,
     action_permission_menu,
     action_pick_model,
     action_pick_theme,
@@ -50,7 +64,13 @@ from .tui_actions import (
     resolve_pending_approval,
     slash_options,
 )
-from .tui_popups import read_term_event, run_image_modal, run_picker_modal
+from .tui_popups import (
+    coalesce_wheel_events,
+    read_term_event,
+    run_image_modal,
+    run_picker_modal,
+    set_before_modal_hook,
+)
 from .tui_render import render_tui
 
 _BRACKETED_PASTE_ON = "\x1b[?2004h"
@@ -138,10 +158,24 @@ class AgydTUI:
         self.copy_targets: dict[str, tuple[str, str]] = {}
         self.image_cache = ImagePreviewCache()
         self._image_lock = threading.Lock()
+        self.gfx_caps: TerminalGraphicsCaps = detect_terminal_graphics(probe_tty=False)
+        self._frame_img_seq: int = 0
+        self._img_version: int = 0
+        self._last_gfx_slots: tuple[tuple[Any, ...], ...] = ()
+        self._gfx_dirty: bool = False
+        self._gfx_force_clearok: bool = False
+        self._gfx_scroll_until: float = 0.0
+        self._gfx_awaiting_settle: bool = False
+        self._gfx_encode_pending: set[tuple[Any, ...]] = set()
+        self._kitty_uploaded_ids: set[int] = set()
         self.chat_scroll = 0
         self.chat_max_scroll = 0
         self.pin_bottom = True
+        self._last_chat_row_count = 0
+        self._pending_prepend_prev_rows = 0
+        self._extra_image_dirs: list[Path] = []
         self.input_buf = MultiLineInput()
+        self._last_paste_at: float = 0.0
         self.queued_messages: list[str] = []
         self.toast = ""
         self.toast_until = 0.0
@@ -194,6 +228,8 @@ class AgydTUI:
             locale.setlocale(locale.LC_ALL, "")
         except locale.Error:
             pass
+        # Probe native terminal graphics (Kitty/iTerm2/Sixel + cell pixel size) cleanly before curses init
+        self.gfx_caps = detect_terminal_graphics(probe_tty=True)
         try:
             curses.wrapper(self._main)
             return 0
@@ -202,10 +238,13 @@ class AgydTUI:
 
     def _image_base_dirs(self) -> list[Path]:
         dirs: list[Path] = []
+        for ed in reversed(getattr(self, "_extra_image_dirs", []) or []):
+            if ed.is_dir() and ed not in dirs:
+                dirs.append(ed)
         ws_path = str(self.detail.get("workspace_path") or "").strip()
         if ws_path:
             p = Path(ws_path).expanduser()
-            if p.is_dir():
+            if p.is_dir() and p not in dirs:
                 dirs.append(p)
         for art in self.artifacts:
             ap = str(art.get("path") or "").strip()
@@ -222,20 +261,49 @@ class AgydTUI:
         base_dirs = self._image_base_dirs()
 
         def _job() -> None:
-            decoded = self.image_cache.load_sync(
-                target,
-                base_dirs=base_dirs,
-                fetch_remote=self.client.fetch_bytes,
-                max_px=240,
-            )
+            from .media import decode_image_bytes, resolve_local_image_path
+
+            raw_bytes: bytes | None = None
+            suffix = Path(target.split("?", 1)[0]).suffix.lower() or ".png"
+            local = resolve_local_image_path(target, base_dirs)
+            if local is not None:
+                try:
+                    raw_bytes = local.read_bytes()
+                    suffix = local.suffix.lower() or suffix
+                except Exception:
+                    raw_bytes = None
+            elif target.startswith("/api/"):
+                try:
+                    raw_bytes = self.client.fetch_bytes(target)
+                except Exception:
+                    raw_bytes = None
+            decoded = decode_image_bytes(raw_bytes, max_px=640, suffix=suffix) if raw_bytes else None
             with self._image_lock:
-                self.image_cache.store_decoded(target, decoded)
+                self.image_cache.store_decoded(target, decoded, raw_bytes=raw_bytes if decoded is not None else None)
+            # Pre-warm inline Retina PNG off-thread so Kitty/iTerm2 render is 0ms instant on arrival!
+            if decoded is not None and self.gfx_caps.protocol in ("kitty", "iterm2"):
+                png_entry = prepare_png_bytes(raw_bytes, decoded, max_px=1080)
+                if png_entry is not None:
+                    with self._image_lock:
+                        self.image_cache.put_native_cached((target, "kitty_png", 1080), png_entry)
+            with self._image_lock:
+                self._img_version += 1
+            self._gfx_dirty = True
             self.events.put(("image_ready", target))
 
         threading.Thread(target=_job, daemon=True).start()
 
-    def render_inline_image(self, target: str, caption: str, width: int) -> list[RichLine]:
-        """Render an embedded Markdown or uploaded image inline via Silex 2x2 quadrant glyphs."""
+    def render_inline_image(
+        self,
+        target: str,
+        caption: str,
+        width: int,
+        *,
+        allow_native: bool = True,
+        max_cols: int | None = None,
+        max_rows: int | None = None,
+    ) -> list[RichLine]:
+        """Render an embedded image inline using native HD graphics (Kitty/iTerm2/Sixel) or 2x2 Quadrant fallback."""
         raw = (target or "").strip()
         if not raw:
             return []
@@ -245,9 +313,17 @@ class AgydTUI:
             txt = f"[🖼 {lbl_name}]"
             return [("muted", txt, [("muted", txt)])]
 
+        use_native = allow_native and self.gfx_caps.is_native
+        eff_cols = max(14, max_cols if max_cols is not None else min(width - 4, 76))
+        eff_rows = max(4, max_rows if max_rows is not None else 20)
         with self._image_lock:
             loaded = self.image_cache.is_loaded(raw)
-            grid = self.image_cache.get_grid(raw, max_cols=max(12, min(width - 4, 62)), max_rows=14) if loaded else None
+            dims = self.image_cache.get_source_dims(raw) if loaded else None
+            grid = (
+                None
+                if use_native
+                else (self.image_cache.get_grid(raw, max_cols=eff_cols, max_rows=eff_rows) if loaded else None)
+            )
 
         if not loaded:
             self._async_load_image(raw)
@@ -255,25 +331,512 @@ class AgydTUI:
             txt = f"╭─ 🖼 {lbl_name}{load_s}"
             return [("accent", txt, [("code_bar", "╭─ "), ("accent", f"🖼 {lbl_name}"), ("muted", load_s)])]
 
-        if grid is None:
+        if dims is None or (not use_native and grid is None):
             txt = tr("tui.img.failed", name=lbl_name)
             return [("muted", txt, [("muted", txt)])]
 
-        dim_s = f" {grid.src_width}×{grid.src_height}"
+        src_w, src_h = dims
         tag = f"img_preview:{raw}"
+        proto_s = f" [{self.gfx_caps.badge}]" if use_native else ""
         hdr_spans: list[Span] = [
             ("code_bar", "╭─ "),
             ("accent", f"🖼 {lbl_name}"),
-            ("muted", dim_s),
+            ("muted", f" {src_w}×{src_h}{proto_s}"),
             ("green", tr("tui.img.zoom")),
         ]
         out: list[RichLine] = [(tag, "".join(t for _, t in hdr_spans), hdr_spans)]
+
+        if use_native:
+            cols, rows = fit_image_cells(
+                src_w,
+                src_h,
+                max_cols=eff_cols,
+                max_rows=eff_rows,
+                cell_w_px=self.gfx_caps.cell_w_px,
+                cell_h_px=self.gfx_caps.cell_h_px,
+            )
+            slot_id = self._frame_img_seq
+            self._frame_img_seq += 1
+            blank_line = " " * cols
+            for sr in range(rows):
+                slot_tag = f"img_slot:{slot_id}:{sr}:{rows}:{cols}:{raw}"
+                line_spans: list[Span] = [("code_bar", "│ "), ("body", blank_line)]
+                out.append((slot_tag, "│ " + blank_line, line_spans))
+            bot = "╰" + "─" * min(max(8, cols + 2), max(8, width - 2))
+            out.append(("code_bar", bot, [("code_bar", bot)]))
+            return out
+
+        assert grid is not None
         for row_spans in grid.span_rows:
-            line_spans: list[Span] = [("code_bar", "│ ")] + list(row_spans)
+            line_spans = [("code_bar", "│ ")] + list(row_spans)
             out.append((tag, "".join(t for _, t in line_spans), line_spans))
         bot = "╰" + "─" * min(max(8, grid.cols + 2), max(8, width - 2))
         out.append(("code_bar", bot, [("code_bar", bot)]))
         return out
+
+    def _emit_native_image_payload(
+        self,
+        target: str,
+        *,
+        row: int,
+        col: int,
+        cols: int,
+        vis_rows: int,
+        clip_top: int,
+        total_rows: int,
+        placement_id: int,
+        allow_async: bool = False,
+        max_px: int = 1080,
+    ) -> tuple[str, bool]:
+        """Build native terminal escape sequence for one image slice.
+
+        Returns `(escape_seq, is_ready)`. When `allow_async=True` and encoding is not yet cached,
+        dispatches encoding on a background thread and returns `("", False)` so the UI never stutters.
+        """
+        proto = self.gfx_caps.protocol
+        in_tmux = self.gfx_caps.in_tmux
+        with self._image_lock:
+            raw_bytes = self.image_cache.get_raw_bytes(target)
+            decoded = self.image_cache.get_decoded(target)
+            kitty_id = self.image_cache.get_kitty_id(target)
+        if raw_bytes is None and decoded is None:
+            return ("", True)
+
+        crop_top = max(0.0, min(0.99, clip_top / float(max(1, total_rows))))
+        crop_bot = max(crop_top + 0.01, min(1.0, (clip_top + vis_rows) / float(max(1, total_rows))))
+        is_cropped = clip_top > 0 or vis_rows < total_rows
+
+        def _spawn_encode(cache_key: tuple[Any, ...], builder: Callable[[], Any]) -> None:
+            with self._image_lock:
+                if cache_key in self._gfx_encode_pending:
+                    return
+                self._gfx_encode_pending.add(cache_key)
+
+            def _job() -> None:
+                val: Any = None
+                try:
+                    val = builder()
+                except Exception:
+                    val = None
+                with self._image_lock:
+                    self._gfx_encode_pending.discard(cache_key)
+                    if val is not None:
+                        self.image_cache.put_native_cached(cache_key, val)
+                    self._img_version += 1
+                self._gfx_dirty = True
+                self.events.put(("image_ready", target))
+
+            threading.Thread(target=_job, daemon=True).start()
+
+        if proto == "kitty":
+            png_key = (target, "kitty_png", max_px)
+            # Separate Kitty ID for full-res lightbox so inline 1080px cache & lightbox 2048px don't collide
+            eff_kitty_id = kitty_id if max_px <= 1200 else (kitty_id + 30000)
+            with self._image_lock:
+                png_entry = self.image_cache.get_native_cached(png_key)
+            if png_entry is None:
+                if allow_async:
+                    _spawn_encode(png_key, lambda: prepare_png_bytes(raw_bytes, decoded, max_px=max_px))
+                    return ("", False)
+                png_entry = prepare_png_bytes(raw_bytes, decoded, max_px=max_px)
+                if png_entry is None:
+                    return ("", True)
+                with self._image_lock:
+                    self.image_cache.put_native_cached(png_key, png_entry)
+            png_bytes, pw, ph = png_entry
+            out_parts: list[str] = []
+            if eff_kitty_id not in self._kitty_uploaded_ids:
+                out_parts.append(encode_kitty_transmit(eff_kitty_id, png_bytes, in_tmux=in_tmux))
+                self._kitty_uploaded_ids.add(eff_kitty_id)
+            if is_cropped:
+                sy = max(0, min(ph - 1, int(round(ph * crop_top))))
+                sh = max(1, min(ph - sy, int(round(ph * (crop_bot - crop_top)))))
+                out_parts.append(
+                    encode_kitty_place(
+                        eff_kitty_id,
+                        placement_id,
+                        row=row,
+                        col=col,
+                        cols=cols,
+                        rows=vis_rows,
+                        src_x=0,
+                        src_y=sy,
+                        src_w=pw,
+                        src_h=sh,
+                        in_tmux=in_tmux,
+                    )
+                )
+            else:
+                out_parts.append(
+                    encode_kitty_place(
+                        eff_kitty_id,
+                        placement_id,
+                        row=row,
+                        col=col,
+                        cols=cols,
+                        rows=vis_rows,
+                        in_tmux=in_tmux,
+                    )
+                )
+            return ("".join(out_parts), True)
+
+        if proto == "iterm2":
+            it_key = (target, "iterm2", max_px, clip_top, vis_rows, total_rows)
+            with self._image_lock:
+                png_entry = self.image_cache.get_native_cached(it_key)
+            if png_entry is None:
+                if allow_async:
+                    _spawn_encode(
+                        it_key,
+                        lambda: prepare_png_bytes(
+                            raw_bytes,
+                            decoded,
+                            max_px=max_px,
+                            crop_top_frac=crop_top,
+                            crop_bot_frac=crop_bot,
+                        ),
+                    )
+                    return ("", False)
+                png_entry = prepare_png_bytes(
+                    raw_bytes,
+                    decoded,
+                    max_px=max_px,
+                    crop_top_frac=crop_top,
+                    crop_bot_frac=crop_bot,
+                )
+                if png_entry is None:
+                    return ("", True)
+                with self._image_lock:
+                    self.image_cache.put_native_cached(it_key, png_entry)
+            png_bytes, _, _ = png_entry
+            return (
+                encode_iterm2_place(
+                    png_bytes,
+                    row=row,
+                    col=col,
+                    cols=cols,
+                    rows=vis_rows,
+                    preserve_aspect=not is_cropped,
+                    in_tmux=in_tmux,
+                ),
+                True,
+            )
+
+        if proto == "sixel":
+            px_w = cols * self.gfx_caps.cell_w_px
+            px_h = vis_rows * self.gfx_caps.cell_h_px
+            sx_key = (target, "sixel", px_w, px_h, clip_top, vis_rows, total_rows)
+            with self._image_lock:
+                cached_seq = self.image_cache.get_native_cached(sx_key)
+            if cached_seq is None:
+                def _build_sixel() -> str:
+                    seq = encode_sixel_place(
+                        raw_bytes,
+                        decoded,
+                        row=0,
+                        col=0,
+                        target_w=px_w,
+                        target_h=px_h,
+                        crop_top_frac=crop_top,
+                        crop_bot_frac=crop_bot,
+                        in_tmux=in_tmux,
+                    )
+                    return seq[6:] if seq.startswith("\x1b[1;1H") else seq
+
+                if allow_async:
+                    _spawn_encode(sx_key, _build_sixel)
+                    return ("", False)
+                cached_seq = _build_sixel()
+                with self._image_lock:
+                    self.image_cache.put_native_cached(sx_key, cached_seq)
+            if not cached_seq:
+                return ("", True)
+            return (f"\x1b[{row + 1};{col + 1}H" + cached_seq, True)
+
+        return ("", True)
+
+    def _erase_last_slots(self, win: curses.window | None = None) -> None:
+        """Immediately erase all previously drawn native graphics rects with zero screen flash."""
+        proto = self.gfx_caps.protocol
+        if proto == "kitty":
+            try:
+                sys.stdout.write("\x1b7" + encode_kitty_clear(free_data=False, in_tmux=self.gfx_caps.in_tmux) + "\x1b8")
+                sys.stdout.flush()
+            except Exception:
+                pass
+        elif proto in ("iterm2", "sixel") and self._last_gfx_slots:
+            max_h = max_w = 0
+            if win is not None:
+                try:
+                    max_h, max_w = win.getmaxyx()
+                except Exception:
+                    pass
+            rects = [(int(s[1]), int(s[2]), int(s[3]), int(s[5])) for s in self._last_gfx_slots]
+            erase_seq = encode_erase_rects(rects, pad_rows=2, pad_cols=2, max_h=max_h, max_w=max_w)
+            if erase_seq:
+                try:
+                    sys.stdout.write("\x1b7" + erase_seq + "\x1b8")
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+
+    def _clear_native_graphics(self, *, free_data: bool = False) -> None:
+        if self.gfx_caps.protocol == "kitty":
+            try:
+                sys.stdout.write(encode_kitty_clear(free_data=free_data, in_tmux=self.gfx_caps.in_tmux))
+                sys.stdout.flush()
+            except Exception:
+                pass
+            if free_data:
+                self._kitty_uploaded_ids.clear()
+        elif self._last_gfx_slots:
+            self._erase_last_slots()
+
+    def _reset_page_graphics(self, *, clearok: bool = True) -> None:
+        """Guarantee zero ghost pixels when switching conversations, archiving, or closing overlays."""
+        if not self.gfx_caps.is_native:
+            return
+        self._erase_last_slots()
+        self._last_gfx_slots = ()
+        self._gfx_dirty = True
+        self._gfx_awaiting_settle = False
+        self._gfx_scroll_until = 0.0
+        if clearok:
+            self._gfx_force_clearok = True
+
+    def _on_chat_scrolled(self, win: curses.window | None = None) -> None:
+        """Keep scrolling silky-smooth: lockstep 45B moves for uploaded Kitty images; settle debounce for Sixel/iTerm2."""
+        if not self.gfx_caps.is_native:
+            return
+        if self.gfx_caps.protocol == "kitty":
+            # If all visible images are already uploaded in terminal RAM, move them in lockstep (zero blink, 45B/frame)!
+            with self._image_lock:
+                all_uploaded = bool(self._last_gfx_slots) and all(
+                    self.image_cache.get_kitty_id(str(s[0])) in self._kitty_uploaded_ids
+                    for s in self._last_gfx_slots
+                )
+            if all_uploaded:
+                self._gfx_scroll_until = 0.0
+                self._gfx_awaiting_settle = False
+                return
+            self._gfx_scroll_until = time.monotonic() + 0.06
+            self._gfx_awaiting_settle = True
+            return
+
+        # Sixel / iTerm2 must re-transmit image bytes on move: erase immediately and redraw once scroll settles!
+        self._gfx_scroll_until = time.monotonic() + 0.15
+        self._gfx_awaiting_settle = True
+        if self._last_gfx_slots:
+            self._erase_last_slots(win)
+            self._last_gfx_slots = ()
+            self._gfx_dirty = True
+            if win is not None:
+                try:
+                    win.touchwin()
+                except Exception:
+                    pass
+
+    def _suspend_native_graphics(self, stdscr: curses.window) -> None:
+        """Clear active native image overlays before any popup/dropdown opens so they never bleed through."""
+        if not self.gfx_caps.is_native:
+            return
+        had_slots = bool(self._last_gfx_slots)
+        self._erase_last_slots()
+        self._last_gfx_slots = ()
+        self._gfx_dirty = True
+        if had_slots:
+            try:
+                stdscr.clearok(True)
+                stdscr.touchwin()
+                stdscr.refresh()
+            except Exception:
+                pass
+
+    def _sync_native_graphics(self, win: curses.window | None, slots: list[dict[str, Any]]) -> None:
+        """Flicker-free, scroll-debounced, off-thread differential sync of visible native HD images."""
+        if not self.gfx_caps.is_native:
+            if self._last_gfx_slots:
+                self._clear_native_graphics(free_data=False)
+                self._last_gfx_slots = ()
+            return
+
+        now = time.monotonic()
+        if now < self._gfx_scroll_until:
+            if self._last_gfx_slots:
+                self._erase_last_slots()
+                self._last_gfx_slots = ()
+                self._gfx_dirty = True
+            self._gfx_awaiting_settle = bool(slots)
+            return
+        self._gfx_awaiting_settle = False
+
+        sig = tuple(
+            (
+                str(s["target"]),
+                int(s["row"]),
+                int(s["col"]),
+                int(s["cols"]),
+                int(s["clip_top"]),
+                int(s["vis_rows"]),
+                int(s["total_rows"]),
+            )
+            for s in slots
+        )
+        if sig == self._last_gfx_slots and not self._gfx_dirty:
+            return
+
+        had_prev = bool(self._last_gfx_slots)
+        proto = self.gfx_caps.protocol
+        if proto in ("iterm2", "sixel") and had_prev:
+            # Explicitly overwrite previous Sixel/iTerm2 cells with spaces before repainting borders/text
+            self._erase_last_slots(win)
+            if win is not None:
+                try:
+                    win.touchwin()
+                    win.refresh()
+                except Exception:
+                    pass
+
+        if not slots:
+            if proto == "kitty" and (had_prev or self._gfx_dirty):
+                self._clear_native_graphics(free_data=False)
+            self._last_gfx_slots = ()
+            self._gfx_dirty = False
+            return
+
+        out_parts: list[str] = ["\x1b7"]
+        if proto == "kitty":
+            out_parts.append(encode_kitty_clear(free_data=False, in_tmux=self.gfx_caps.in_tmux))
+        all_ready = True
+        drawn_sig: list[tuple[Any, ...]] = []
+        for pidx, s in enumerate(slots, start=1):
+            chunk, ready = self._emit_native_image_payload(
+                str(s["target"]),
+                row=int(s["row"]),
+                col=int(s["col"]),
+                cols=int(s["cols"]),
+                vis_rows=int(s["vis_rows"]),
+                clip_top=int(s["clip_top"]),
+                total_rows=int(s["total_rows"]),
+                placement_id=pidx,
+                allow_async=True,
+            )
+            if not ready:
+                all_ready = False
+            elif chunk:
+                out_parts.append(chunk)
+                drawn_sig.append(sig[pidx - 1])
+        out_parts.append("\x1b8")
+
+        try:
+            if len(out_parts) > 2:
+                sys.stdout.write("".join(out_parts))
+                sys.stdout.flush()
+        except Exception:
+            pass
+        self._last_gfx_slots = tuple(drawn_sig)
+        self._gfx_dirty = not all_ready
+
+    def open_image_lightbox(self, stdscr: curses.window, raw_target: str) -> None:
+        """Open the full-screen HD image lightbox for any chat or Markdown artifact image."""
+        if not raw_target:
+            return
+        sh, sw = stdscr.getmaxyx()
+        max_c = max(20, int(sw * 0.86) - 6)
+        max_r = max(8, int(sh * 0.84) - 5)
+        with self._image_lock:
+            dims = self.image_cache.get_source_dims(raw_target)
+            grid = self.image_cache.get_grid(raw_target, max_cols=max_c, max_rows=max_r)
+        if dims is None and grid is None:
+            self._set_toast(tr("tui.toast.img_not_ready"), 2.5)
+            return
+        title = Path(raw_target.split("#", 1)[0].split("?", 1)[0]).name or "Image"
+        native_draw = None
+        native_clear = None
+        lightbox_rect: list[tuple[int, int, int, int]] = []
+        if self.gfx_caps.is_native and dims is not None:
+            src_w, src_h = dims
+
+            def _draw_lightbox(box_y: int, box_x: int, box_w: int, box_h: int) -> bool:
+                cols, rows = fit_image_cells(
+                    src_w,
+                    src_h,
+                    max_cols=box_w,
+                    max_rows=box_h,
+                    cell_w_px=self.gfx_caps.cell_w_px,
+                    cell_h_px=self.gfx_caps.cell_h_px,
+                )
+                top_pad = max(0, (box_h - rows) // 2)
+                left_pad = max(0, (box_w - cols) // 2)
+                r0, c0 = box_y + top_pad, box_x + left_pad
+                payload_seq, _ = self._emit_native_image_payload(
+                    raw_target,
+                    row=r0,
+                    col=c0,
+                    cols=cols,
+                    vis_rows=rows,
+                    clip_top=0,
+                    total_rows=rows,
+                    placement_id=999,
+                    allow_async=False,
+                    max_px=2048,
+                )
+                if not payload_seq:
+                    return False
+                lightbox_rect[:] = [(r0, c0, cols, rows)]
+                try:
+                    sys.stdout.write("\x1b7" + payload_seq + "\x1b8")
+                    sys.stdout.flush()
+                    return True
+                except Exception:
+                    return False
+
+            def _clear_lightbox() -> None:
+                if self.gfx_caps.protocol == "kitty":
+                    self._clear_native_graphics(free_data=False)
+                elif lightbox_rect:
+                    try:
+                        sys.stdout.write("\x1b7" + encode_erase_rects(lightbox_rect) + "\x1b8")
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
+                lightbox_rect.clear()
+
+            native_draw = _draw_lightbox
+            native_clear = _clear_lightbox
+
+        run_image_modal(
+            stdscr,
+            title,
+            grid,
+            native_draw=native_draw,
+            native_clear=native_clear,
+            src_dims=dims,
+            proto_badge=self.gfx_caps.badge,
+        )
+        self._reset_page_graphics(clearok=True)
+
+    def cycle_image_protocol(self, stdscr: curses.window) -> None:
+        """Cycle image renderer mode (Kitty HD -> iTerm2 HD -> Sixel HD -> Quad) from the View menu."""
+        order = ("kitty", "iterm2", "sixel", "quad")
+        cur = self.gfx_caps.protocol
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "kitty"
+        self._clear_native_graphics(free_data=True)
+        self.gfx_caps = TerminalGraphicsCaps(
+            protocol=nxt,
+            cell_w_px=self.gfx_caps.cell_w_px,
+            cell_h_px=self.gfx_caps.cell_h_px,
+            in_tmux=self.gfx_caps.in_tmux,
+            terminal_name=self.gfx_caps.terminal_name,
+            auto_detected=self.gfx_caps.auto_detected,
+        )
+        self._last_gfx_slots = ()
+        self._gfx_dirty = True
+        try:
+            stdscr.touchwin()
+        except Exception:
+            pass
+        self._set_toast(tr("tui.toast.img_proto", proto=self.gfx_caps.badge), 3.0)
 
     def _set_toast(self, msg: str, seconds: float = 3.0) -> None:
         self.toast = msg
@@ -559,6 +1122,7 @@ class AgydTUI:
     def _clear_active_conversation(self) -> None:
         """Stop active SSE stream and reset right-pane state cleanly when no conversation remains."""
         self._stop_sse()
+        self._reset_page_graphics(clearok=True)
         self.active_id = ""
         self.detail = {}
         self.messages = []
@@ -578,11 +1142,14 @@ class AgydTUI:
         self.chat_scroll = 0
         self.chat_max_scroll = 0
         self.pin_bottom = True
+        self._last_chat_row_count = 0
+        self._pending_prepend_prev_rows = 0
 
     def _prepare_conv_switch(self, next_conv_id: str) -> None:
         """Immediately vacate stale archived/deleted right-pane messages while the next conversation loads."""
         nxt_meta = next((c for c in self.conversations if str(c.get("id") or "") == next_conv_id), {})
         self._stop_sse()
+        self._reset_page_graphics(clearok=True)
         self.detail = {
             "id": next_conv_id,
             "title": str(nxt_meta.get("title") or next_conv_id[:8]),
@@ -607,6 +1174,8 @@ class AgydTUI:
         self.chat_scroll = 0
         self.chat_max_scroll = 0
         self.pin_bottom = True
+        self._last_chat_row_count = 0
+        self._pending_prepend_prev_rows = 0
 
     def _remove_conv_and_advance(self, conv_id: str, *, toast_prefix: str) -> None:
         """Optimistically remove an archived/deleted conversation without sidebar jump or stale right pane."""
@@ -701,18 +1270,7 @@ class AgydTUI:
         self.active_id = conv_id
         self.unread_done_ids.discard(conv_id)
         if changed:
-            self._stop_sse()
-            self.pin_bottom = True
-            self.is_running = False
-            self.active_tool = ""
-            self.run_started_at = 0.0
-            self.completed_info = None
-            self.pending_approvals = []
-            self.active_question = None
-            self.pending_feedback_artifact = None
-            self.queued_messages = []
-            self.has_more = False
-            self.min_step = 0
+            self._prepare_conv_switch(conv_id)
 
         def _job() -> None:
             try:
@@ -725,16 +1283,22 @@ class AgydTUI:
 
     def _async_load_older(self) -> None:
         cid = self.active_id
-        if not cid or not self.has_more or self._loading_older or self.min_step <= 1:
+        if not cid or not self.has_more or self._loading_older or self.min_step <= 0:
             if not self.has_more:
                 self._set_toast(tr("tui.toast.at_oldest"))
             return
         self._loading_older = True
         before = self.min_step
+        use_local = self._is_loopback_hub()
         self._set_toast(tr("tui.toast.loading_older"), 2.0)
 
         def _job() -> None:
             try:
+                if use_local:
+                    local_page = load_transcript_page_before(cid, before_step=before, limit=40)
+                    if local_page is not None and local_page.get("messages"):
+                        self.events.put(("older_ok", (cid, local_page)))
+                        return
                 det = self.client.get_detail(cid, limit=40, before_step=before, approval_intercept=self.approval_intercept)
                 self.events.put(("older_ok", (cid, det)))
             except Exception as exc:
@@ -994,13 +1558,43 @@ class AgydTUI:
                 det, should_start_sse = payload
                 if det.get("id") != self.active_id:
                     continue
+                cid = str(det.get("id") or "")
+                prev_msgs = list(self.messages) if not should_start_sse else []
+                prev_min = int(self.min_step) if (not should_start_sse and prev_msgs) else None
+                prev_has_more = bool(self.has_more) if (not should_start_sse and prev_msgs) else False
                 self.detail = det
-                self.messages = list(det.get("messages") or [])
+                hub_msgs = list(det.get("messages") or [])
+                raw_min = int(det["min_step"]) if det.get("min_step") is not None else 0
+                raw_more = bool(det.get("has_more"))
+                if self._is_loopback_hub() and cid:
+                    merged_msgs, merged_min, merged_more = merge_hub_with_local_transcript(
+                        cid,
+                        hub_msgs,
+                        hub_min_step=raw_min,
+                        hub_has_more=raw_more,
+                    )
+                else:
+                    merged_msgs, merged_min, merged_more = hub_msgs, raw_min, raw_more
+                # Preserve already-loaded older messages across background refreshes of the same conversation
+                if prev_msgs and prev_min is not None and prev_min < merged_min:
+                    new_keys = {(m.get("step_index"), m.get("role")) for m in merged_msgs}
+                    kept_older = [
+                        m
+                        for m in prev_msgs
+                        if not m.get("_optimistic")
+                        and m.get("step_index") is not None
+                        and int(m.get("step_index") or 0) < merged_min
+                        and (m.get("step_index"), m.get("role")) not in new_keys
+                    ]
+                    if kept_older:
+                        merged_msgs = kept_older + merged_msgs
+                        merged_min = prev_min
+                        merged_more = prev_has_more
+                self.messages = merged_msgs
                 self.steps = list(det.get("steps") or [])
                 self.artifacts = list(det.get("artifacts") or [])
                 self.models = list(det.get("models") or self.models)
                 # Inherit this conversation's own Desktop model unless explicitly overridden in this session.
-                cid = str(det.get("id") or "")
                 conv_model = str(det.get("model") or "").strip()
                 if cid in self.conv_model_overrides:
                     self.selected_model = self.conv_model_overrides[cid]
@@ -1014,9 +1608,12 @@ class AgydTUI:
                 self.pending_approvals = list(det.get("pending_approvals") or [])
                 if self.pending_approvals and self.pending_approvals[0]["id"] != prev_apr:
                     curses.beep()
-                self.max_step = int(det.get("max_step") or 0)
-                self.min_step = int(det.get("min_step") or 0)
-                self.has_more = bool(det.get("has_more"))
+                self.max_step = max(
+                    int(det.get("max_step") or 0),
+                    max((int(m.get("step_index") or 0) for m in self.messages if not m.get("_optimistic")), default=0),
+                )
+                self.min_step = merged_min
+                self.has_more = merged_more
                 self.active_question = self._normalize_active_question(cid, det.get("active_question"))
                 self.pending_feedback_artifact = self._normalize_pending_feedback(
                     cid, det.get("pending_feedback_artifact")
@@ -1054,8 +1651,11 @@ class AgydTUI:
                 if older_msgs:
                     existing_keys = {(m.get("step_index"), m.get("role")) for m in self.messages}
                     fresh = [m for m in older_msgs if (m.get("step_index"), m.get("role")) not in existing_keys]
-                    self.messages = fresh + self.messages
-                    self.min_step = int(det.get("min_step") or self.min_step)
+                    if fresh:
+                        self._pending_prepend_prev_rows = self._last_chat_row_count
+                        self.messages = fresh + self.messages
+                    if det.get("min_step") is not None:
+                        self.min_step = int(det["min_step"])
                     self.has_more = bool(det.get("has_more"))
                     self.pin_bottom = False
                     self._set_toast(tr("tui.toast.loaded_older", n=len(fresh)), 2.0)
@@ -1182,6 +1782,7 @@ class AgydTUI:
             stdscr.keypad(True)
             stdscr.timeout(90)
             stdscr.refresh()
+            set_before_modal_hook(lambda: self._suspend_native_graphics(stdscr))
             sys.stdout.write(_BRACKETED_PASTE_ON + _EXT_KEYS_ON + _MOUSE_ON_SEQ)
             sys.stdout.flush()
             self._async_fetch_list(self.initial_conv_id)
@@ -1192,11 +1793,15 @@ class AgydTUI:
                     self._async_fetch_list()
                 self._sync_term_title()
                 render_tui(stdscr, self)
-                ev, val = read_term_event(stdscr, default_timeout=90)
+                poll_ms = 50 if self._gfx_awaiting_settle else 90
+                stdscr.timeout(poll_ms)
+                ev, val = read_term_event(stdscr, default_timeout=poll_ms)
                 if ev == "NONE":
                     continue
                 self._handle_event(stdscr, ev, val)
         finally:
+            set_before_modal_hook(None)
+            self._clear_native_graphics(free_data=True)
             try:
                 sys.stdout.write(_BRACKETED_PASTE_OFF + _EXT_KEYS_OFF + _MOUSE_OFF_SEQ + "\x1b]0;agyd\x07")
                 sys.stdout.flush()
@@ -1216,8 +1821,14 @@ class AgydTUI:
                 self.sidebar_scroll = max(0, self.sidebar_scroll - 3)
                 self.sidebar_idx = max(0, min(self.sidebar_idx - 3, self.sidebar_scroll + vis_rows - 1))
             else:
+                ticks = coalesce_wheel_events(stdscr, "wheel_up", default_timeout=50 if self._gfx_awaiting_settle else 90)
                 self.pin_bottom = False
-                self.chat_scroll = max(0, self.chat_scroll - 3)
+                prev_s = self.chat_scroll
+                self.chat_scroll = max(0, self.chat_scroll - 3 * ticks)
+                if self.chat_scroll != prev_s:
+                    self._on_chat_scrolled(stdscr)
+                elif prev_s == 0 and self.has_more and not self._loading_older:
+                    self._async_load_older()
             return
         if mkind == "wheel_down":
             if sidebar_w and mx < sidebar_w and body_top <= my < body_bot:
@@ -1228,9 +1839,13 @@ class AgydTUI:
                 max_idx = max(0, total_r - 1)
                 self.sidebar_idx = max(self.sidebar_scroll, min(max_idx, self.sidebar_idx + 3))
             else:
-                self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 3)
+                ticks = coalesce_wheel_events(stdscr, "wheel_down", default_timeout=50 if self._gfx_awaiting_settle else 90)
+                prev_s = self.chat_scroll
+                self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 3 * ticks)
                 if self.chat_scroll >= self.chat_max_scroll:
                     self.pin_bottom = True
+                if self.chat_scroll != prev_s:
+                    self._on_chat_scrolled(stdscr)
             return
 
         if mkind != "left":
@@ -1301,6 +1916,8 @@ class AgydTUI:
             action_diff(self, stdscr, anchor=anchor)
         elif action == "artifacts":
             action_artifacts(self, stdscr, anchor=anchor)
+        elif action == "open_md":
+            action_open_markdown(self, stdscr, str(payload or ""))
         elif action == "model":
             action_pick_model(self, stdscr, anchor=anchor)
         elif action == "theme":
@@ -1317,18 +1934,7 @@ class AgydTUI:
             if item:
                 action_copy_text(self, item[0], item[1])
         elif action == "img_preview":
-            raw_target = str(payload or "")
-            if raw_target:
-                sh, sw = stdscr.getmaxyx()
-                max_c = max(20, int(sw * 0.86) - 6)
-                max_r = max(8, int(sh * 0.84) - 5)
-                with self._image_lock:
-                    grid = self.image_cache.get_grid(raw_target, max_cols=max_c, max_rows=max_r)
-                if grid is not None:
-                    title = Path(raw_target.split("#", 1)[0].split("?", 1)[0]).name or "Image"
-                    run_image_modal(stdscr, title, grid)
-                else:
-                    self._set_toast(tr("tui.toast.img_not_ready"), 2.5)
+            self.open_image_lightbox(stdscr, str(payload or ""))
         elif action == "toggle_select_mode":
             self._toggle_select_mode()
         elif action == "quick_menu":
@@ -1427,16 +2033,28 @@ class AgydTUI:
             return
         if ev == "ALT_UP":
             self.pin_bottom = False
+            prev_s = self.chat_scroll
             self.chat_scroll = max(0, self.chat_scroll - 5)
+            if self.chat_scroll != prev_s:
+                self._on_chat_scrolled(stdscr)
             return
         if ev == "ALT_DOWN":
+            prev_s = self.chat_scroll
             self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 5)
             if self.chat_scroll >= self.chat_max_scroll:
                 self.pin_bottom = True
+            if self.chat_scroll != prev_s:
+                self._on_chat_scrolled(stdscr)
             return
         if ev == "PASTE":
             self.focus = "input"
-            self.input_buf.insert_text(str(val or ""))
+            pasted_s = str(val or "")
+            if pasted_s:
+                self.input_buf.insert_text(pasted_s)
+                self._last_paste_at = time.monotonic()
+                n_lines = pasted_s.replace("\r\n", "\n").replace("\r", "\n").count("\n") + 1
+                if n_lines >= 2:
+                    self._set_toast(tr("tui.toast.pasted_lines", n=n_lines), 3.0)
             return
         if ev == "ESC":
             if self.select_mode:
@@ -1453,6 +2071,9 @@ class AgydTUI:
         key = val
         if key == curses.KEY_RESIZE:
             curses.update_lines_cols()
+            self._clear_native_graphics(free_data=False)
+            self._last_gfx_slots = ()
+            self._gfx_dirty = True
             return
         if key in ("\x11", "\x03"):  # Ctrl-Q / Ctrl-C
             self._running = False
@@ -1518,14 +2139,20 @@ class AgydTUI:
             return
         if key == curses.KEY_PPAGE:
             self.pin_bottom = False
+            prev_s = self.chat_scroll
             self.chat_scroll = max(0, self.chat_scroll - 12)
+            if self.chat_scroll != prev_s:
+                self._on_chat_scrolled(stdscr)
             if self.chat_scroll == 0 and self.has_more:
                 self._async_load_older()
             return
         if key == curses.KEY_NPAGE:
+            prev_s = self.chat_scroll
             self.chat_scroll = min(self.chat_max_scroll, self.chat_scroll + 12)
             if self.chat_scroll >= self.chat_max_scroll:
                 self.pin_bottom = True
+            if self.chat_scroll != prev_s:
+                self._on_chat_scrolled(stdscr)
             return
 
         if self.focus == "sidebar":
@@ -1617,6 +2244,11 @@ class AgydTUI:
             self.input_buf.insert_newline()
             return
         if key in ("\r", curses.KEY_ENTER):
+            # Guard against a stray trailing CR arriving milliseconds after a chunked SSH paste
+            if self._last_paste_at > 0.0 and (time.monotonic() - self._last_paste_at) < 0.16:
+                self.input_buf.insert_newline()
+                self._last_paste_at = time.monotonic()
+                return
             self._submit_input(stdscr, force_immediate=False)
             return
         if key in (curses.KEY_BACKSPACE, "\x7f", "\b", 127):
@@ -1654,6 +2286,9 @@ class AgydTUI:
             return
         if key == "\x0c":  # Ctrl-L redraw
             stdscr.clear()
+            self._clear_native_graphics(free_data=False)
+            self._last_gfx_slots = ()
+            self._gfx_dirty = True
             return
         if isinstance(key, str) and key.isprintable():
             self.input_buf.insert_text(key)

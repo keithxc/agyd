@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import curses
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 from . import __version__
 from .formatters import display_width, format_relative_age, render_chat_rows, truncate_width
 from .i18n import tr
+from .term_gfx import DEC_SYNC_BEGIN, DEC_SYNC_END
 from .theme import (
     P_ACCENT,
     P_ACTIVE_ROW,
@@ -40,19 +42,32 @@ from .theme import (
 from .tui_popups import _safe_addstr
 
 
-def draw_spans(win: curses.window, y: int, x: int, max_w: int, spans: list[tuple[str, str]]) -> None:
+def draw_spans(
+    win: curses.window,
+    y: int,
+    x: int,
+    max_w: int,
+    spans: list[tuple[str, str]],
+) -> list[tuple[int, int, str]]:
     """Render styled `(style_key, text)` spans horizontally across a curses row with clipping."""
     cur_x = x
     end_x = x + max(0, max_w)
+    md_hits: list[tuple[int, int, str]] = []
     for style, text in spans:
-        if not text or cur_x >= end_x:
+        if cur_x >= end_x:
             break
+        if not text:
+            continue
         rem = end_x - cur_x
         piece = truncate_width(text, rem, ellipsis="") if display_width(text) > rem else text
         if not piece:
             break
+        pw = display_width(piece)
         _safe_addstr(win, y, cur_x, piece, resolve_span_attr(style))
-        cur_x += display_width(piece)
+        if style.startswith("md_file:") and pw > 0:
+            md_hits.append((cur_x, cur_x + pw - 1, style[8:]))
+        cur_x += pw
+    return md_hits
 
 
 def _add_hit(app: Any, y: int, x1: int, x2: int, action: str, payload: Any = None) -> None:
@@ -60,12 +75,20 @@ def _add_hit(app: Any, y: int, x1: int, x2: int, action: str, payload: Any = Non
 
 
 def render_tui(stdscr: curses.window, app: Any) -> None:
+    if getattr(app, "_gfx_force_clearok", False):
+        app._gfx_force_clearok = False
+        try:
+            stdscr.clearok(True)
+        except Exception:
+            pass
     stdscr.erase()
     app.hit_zones = []
     h, w = stdscr.getmaxyx()
     if h < 12 or w < 52:
         _safe_addstr(stdscr, 0, 0, tr("ui.too_small"))
         stdscr.refresh()
+        if hasattr(app, "_sync_native_graphics"):
+            app._sync_native_graphics(stdscr, [])
         return
 
     # ── 1) Top Bar (Neovim bufferline/tabline style with clickable action pills) ──
@@ -372,21 +395,58 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             _safe_addstr(stdscr, chat_top, chat_x, " ╰" + "─" * max(2, chat_w - 4) + "╯", curses.color_pair(P_BORDER_FOCUS))
             chat_top += 1
 
-    # ── 4) Chat Viewport ──
-    app.copy_targets = {}
-    lines: list[tuple[str, str, list[tuple[str, str]]]] = []
-    if app.has_more and not app.select_mode:
-        lines.append(("load_more", tr("ui.chat.load_more"), []))
-    lines.extend(
-        render_chat_rows(
-            app.messages,
-            chat_w,
-            show_thoughts=app.show_thoughts,
-            expanded_thoughts=app.expanded_thoughts,
-            copy_targets=None if app.select_mode else app.copy_targets,
-            image_renderer=getattr(app, "render_inline_image", None),
-        )
+    # ── 4) Chat Viewport (cached Markdown layout so scrolling & 90ms idle ticks cost <0.3ms) ──
+    gfx_caps = getattr(app, "gfx_caps", None)
+    msg_sig = (
+        len(app.messages),
+        tuple(
+            (
+                m.get("step_index"),
+                m.get("role"),
+                len(str(m.get("text") or "")),
+                m.get("time_label"),
+                bool((m.get("ask_questions") or {}).get("answered")) if isinstance(m.get("ask_questions"), dict) else None,
+                int(m.get("tool_count") or 0),
+                len(m.get("artifacts") or ()),
+            )
+            for m in app.messages
+        ),
     )
+    chat_cache_key = (
+        app.active_id,
+        chat_w,
+        bool(app.show_thoughts),
+        tuple(sorted(app.expanded_thoughts)),
+        bool(app.select_mode),
+        gfx_caps.protocol if gfx_caps else "quad",
+        gfx_caps.cell_w_px if gfx_caps else 9,
+        gfx_caps.cell_h_px if gfx_caps else 18,
+        int(getattr(app, "_img_version", 0)),
+        bool(app.has_more),
+        msg_sig,
+    )
+    cached_chat = getattr(app, "_chat_layout_cache", None)
+    if cached_chat is not None and cached_chat[0] == chat_cache_key:
+        lines = list(cached_chat[1])
+        app.copy_targets = dict(cached_chat[2])
+    else:
+        app.copy_targets = {}
+        app._frame_img_seq = 0
+        base_lines: list[tuple[str, str, list[tuple[str, str]]]] = []
+        if app.has_more and not app.select_mode:
+            base_lines.append(("load_more", tr("ui.chat.load_more"), []))
+        base_lines.extend(
+            render_chat_rows(
+                app.messages,
+                chat_w,
+                show_thoughts=app.show_thoughts,
+                expanded_thoughts=app.expanded_thoughts,
+                copy_targets=None if app.select_mode else app.copy_targets,
+                image_renderer=getattr(app, "render_inline_image", None),
+            )
+        )
+        app._chat_layout_cache = (chat_cache_key, base_lines, dict(app.copy_targets))
+        lines = list(base_lines)
     now = time.monotonic()
     comp = getattr(app, "completed_info", None)
     has_completed_cur = bool(comp and comp.get("conv_id") == app.active_id and not app.is_running)
@@ -411,6 +471,12 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             lines = [("muted", tr("ui.chat.empty"), [])]
 
     vis_h = max(1, body_bot - chat_top)
+    prev_prepend_rows = int(getattr(app, "_pending_prepend_prev_rows", 0) or 0)
+    if prev_prepend_rows > 0:
+        app._pending_prepend_prev_rows = 0
+        if not app.pin_bottom and len(lines) > prev_prepend_rows:
+            app.chat_scroll += len(lines) - prev_prepend_rows
+    app._last_chat_row_count = len(lines)
     max_scroll = max(0, len(lines) - vis_h)
     app.chat_max_scroll = max_scroll
     if app.pin_bottom:
@@ -438,6 +504,7 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
         "muted": curses.color_pair(P_MUTED),
         "body": curses.color_pair(P_NORMAL),
     }
+    visible_img_slots: dict[str, dict[str, Any]] = {}
     for i in range(vis_h):
         li = app.chat_scroll + i
         if li >= len(lines):
@@ -457,6 +524,40 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                 base_tag = "agy_hdr" if kind_p == "copy_agy" else ("user_hdr" if kind_p == "copy_user" else "code_bar")
                 _safe_addstr(stdscr, ry, chat_x, txt, tag_attrs.get(base_tag, curses.color_pair(P_NORMAL)))
             _add_hit(app, ry, chat_x, w - 1, "copy_target", ckey)
+        elif tag.startswith("img_slot:"):
+            # img_slot:<slot_id>:<sub_row>:<total_rows>:<cols>:<raw_target>
+            parts = tag.split(":", 5)
+            if spans:
+                draw_spans(stdscr, ry, chat_x, chat_w, spans)
+            else:
+                _safe_addstr(stdscr, ry, chat_x, txt, curses.color_pair(P_NORMAL))
+            if len(parts) == 6:
+                slot_id, sub_s, tot_s, cols_s, raw_img = parts[1], parts[2], parts[3], parts[4], parts[5]
+                try:
+                    sub_row = int(sub_s)
+                    tot_rows = max(1, int(tot_s))
+                    slot_cols = max(1, int(cols_s))
+                except ValueError:
+                    sub_row, tot_rows, slot_cols = 0, 1, 1
+                bar_idx = txt.find("│ ")
+                prefix_cols = display_width(txt[: bar_idx + 2]) if bar_idx >= 0 else 2
+                abs_col = chat_x + prefix_cols
+                draw_cols = min(slot_cols, max(1, w - abs_col))
+                rec = visible_img_slots.get(slot_id)
+                if rec is None:
+                    visible_img_slots[slot_id] = {
+                        "slot_id": slot_id,
+                        "target": raw_img,
+                        "row": ry,
+                        "col": abs_col,
+                        "cols": draw_cols,
+                        "clip_top": sub_row,
+                        "vis_rows": 1,
+                        "total_rows": tot_rows,
+                    }
+                else:
+                    rec["vis_rows"] += 1
+                _add_hit(app, ry, chat_x, w - 1, "img_preview", raw_img)
         elif tag.startswith("img_preview:"):
             raw_img = tag.split(":", 1)[1]
             if spans:
@@ -465,16 +566,26 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
                 _safe_addstr(stdscr, ry, chat_x, txt, curses.color_pair(P_CYAN))
             _add_hit(app, ry, chat_x, w - 1, "img_preview", raw_img)
         else:
+            md_hits: list[tuple[int, int, str]] = []
             if spans:
-                draw_spans(stdscr, ry, chat_x, chat_w, spans)
+                md_hits = draw_spans(stdscr, ry, chat_x, chat_w, spans)
             else:
-                _safe_addstr(stdscr, ry, chat_x, txt, tag_attrs.get(tag, curses.color_pair(P_NORMAL)))
+                base_attr = tag_attrs["artifact"] if tag.startswith("artifact:") else tag_attrs.get(tag, curses.color_pair(P_NORMAL))
+                _safe_addstr(stdscr, ry, chat_x, txt, base_attr)
             if tag == "load_more":
                 _add_hit(app, ry, chat_x, w - 1, "load_older", None)
+            elif tag.startswith("artifact:"):
+                _add_hit(app, ry, chat_x, w - 1, "open_md", tag.split(":", 1)[1])
             elif tag == "artifact":
                 _add_hit(app, ry, chat_x, w - 1, "artifacts", None)
             elif tag == "ask_card":
                 _add_hit(app, ry, chat_x, w - 1, "open_question", None)
+            elif md_hits:
+                if len(md_hits) == 1:
+                    _add_hit(app, ry, chat_x, w - 1, "open_md", md_hits[0][2])
+                else:
+                    for hx1, hx2, md_url in md_hits:
+                        _add_hit(app, ry, hx1, hx2, "open_md", md_url)
 
     # ── 5) Interactive Docks (Approval Card / Plan-Question Hint / Running Queue Strip) ──
     dock_y = body_bot
@@ -684,4 +795,21 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
             pass
     else:
         curses.curs_set(0)
-    stdscr.refresh()
+    use_sync = bool(gfx_caps and gfx_caps.is_native and hasattr(app, "_sync_native_graphics"))
+    if use_sync:
+        try:
+            sys.stdout.write(DEC_SYNC_BEGIN)
+            sys.stdout.flush()
+        except Exception:
+            use_sync = False
+    try:
+        stdscr.refresh()
+        if hasattr(app, "_sync_native_graphics"):
+            app._sync_native_graphics(stdscr, list(visible_img_slots.values()))
+    finally:
+        if use_sync:
+            try:
+                sys.stdout.write(DEC_SYNC_END)
+                sys.stdout.flush()
+            except Exception:
+                pass

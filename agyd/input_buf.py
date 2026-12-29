@@ -53,7 +53,7 @@ class MultiLineInput:
         """Insert arbitrary text (including multi-line bracketed paste) at cursor."""
         if not chunk:
             return
-        norm = chunk.replace("\r\n", "\n").replace("\r", "\n")
+        norm = chunk.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
         cur_line = self.lines[self.row]
         before = cur_line[: self.col]
         after = cur_line[self.col :]

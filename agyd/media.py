@@ -29,6 +29,8 @@ class DecodedImage:
     width: int
     height: int
     rgb: bytes  # row-major RGB24 (width * height * 3 bytes)
+    src_width: int = 0
+    src_height: int = 0
 
 
 @dataclass(frozen=True)
@@ -178,7 +180,13 @@ def _decode_with_pillow(raw_bytes: bytes, max_px: int) -> DecodedImage | None:
                 im.thumbnail((max_px, max_px), getattr(Image, "Resampling", Image).LANCZOS)
             bg = Image.new("RGBA", im.size, (26, 27, 38, 255))
             comp = Image.alpha_composite(bg, im).convert("RGB")
-            return DecodedImage(width=comp.width, height=comp.height, rgb=comp.tobytes())
+            return DecodedImage(
+                width=comp.width,
+                height=comp.height,
+                rgb=comp.tobytes(),
+                src_width=src_w,
+                src_height=src_h,
+            )
     except Exception:
         return None
 
@@ -329,8 +337,8 @@ def render_quadrant_grid(
         span_rows.append(row_spans)
 
     return RenderedImageGrid(
-        src_width=src_width or img.width,
-        src_height=src_height or img.height,
+        src_width=src_width or img.src_width or img.width,
+        src_height=src_height or img.src_height or img.height,
         cols=cols,
         rows=rows,
         span_rows=span_rows,
@@ -358,13 +366,18 @@ def resolve_local_image_path(target: str, base_dirs: list[Path] | None = None) -
 
 
 class ImagePreviewCache:
-    """Thread-safe bounded cache of decoded RGB buffers & rendered quadrant grids."""
+    """Thread-safe bounded cache of high-res raw images, decoded RGB buffers & rendered grids."""
 
-    def __init__(self, max_decoded: int = 24, max_grids: int = 48) -> None:
+    def __init__(self, max_decoded: int = 24, max_grids: int = 48, max_native: int = 48) -> None:
         self._max_decoded = max_decoded
         self._max_grids = max_grids
+        self._max_native = max_native
         self._decoded: dict[str, DecodedImage | None] = {}
+        self._raw_bytes: dict[str, bytes] = {}
+        self._kitty_ids: dict[str, int] = {}
+        self._next_kitty_id: int = 100
         self._grids: dict[tuple[str, int, int], RenderedImageGrid] = {}
+        self._native: dict[tuple[Any, ...], Any] = {}
         self._pending: set[str] = set()
 
     def is_loaded(self, target: str) -> bool:
@@ -379,14 +392,50 @@ class ImagePreviewCache:
         self._pending.add(target)
         return True
 
-    def store_decoded(self, target: str, img: DecodedImage | None) -> None:
+    def get_decoded(self, target: str) -> DecodedImage | None:
+        return self._decoded.get(target)
+
+    def get_raw_bytes(self, target: str) -> bytes | None:
+        return self._raw_bytes.get(target)
+
+    def get_source_dims(self, target: str) -> tuple[int, int] | None:
+        img = self._decoded.get(target)
+        if img is None:
+            return None
+        return (img.src_width or img.width, img.src_height or img.height)
+
+    def get_kitty_id(self, target: str) -> int:
+        kid = self._kitty_ids.get(target)
+        if kid is None:
+            kid = self._next_kitty_id
+            self._next_kitty_id = 100 if self._next_kitty_id >= 60000 else (self._next_kitty_id + 1)
+            self._kitty_ids[target] = kid
+        return kid
+
+    def get_native_cached(self, key: tuple[Any, ...]) -> Any:
+        return self._native.get(key)
+
+    def put_native_cached(self, key: tuple[Any, ...], value: Any) -> None:
+        if len(self._native) >= self._max_native and key not in self._native:
+            self._native.pop(next(iter(self._native)), None)
+        self._native[key] = value
+
+    def store_decoded(self, target: str, img: DecodedImage | None, *, raw_bytes: bytes | None = None) -> None:
         self._pending.discard(target)
         if len(self._decoded) >= self._max_decoded and target not in self._decoded:
             oldest = next(iter(self._decoded))
             self._decoded.pop(oldest, None)
+            self._raw_bytes.pop(oldest, None)
+            self._kitty_ids.pop(oldest, None)
             for gk in [k for k in self._grids if k[0] == oldest]:
                 self._grids.pop(gk, None)
+            for nk in [k for k in self._native if k and k[0] == oldest]:
+                self._native.pop(nk, None)
         self._decoded[target] = img
+        if raw_bytes is not None and len(raw_bytes) <= 12 * 1024 * 1024:
+            self._raw_bytes[target] = raw_bytes
+        elif img is None:
+            self._raw_bytes.pop(target, None)
 
     def get_grid(self, target: str, max_cols: int, max_rows: int) -> RenderedImageGrid | None:
         img = self._decoded.get(target)
@@ -412,7 +461,7 @@ class ImagePreviewCache:
         fetch_remote: Callable[[str], bytes | None] | None = None,
         max_px: int = 240,
     ) -> DecodedImage | None:
-        """Load & decode an image from local disk or Hub API, caching the result."""
+        """Load & decode an image from local disk or Hub API, caching high-res bytes + RGB buffer."""
         raw: bytes | None = None
         suffix = Path(target.split("?", 1)[0]).suffix.lower() or ".png"
         local = resolve_local_image_path(target, base_dirs)
@@ -428,5 +477,5 @@ class ImagePreviewCache:
             except Exception:
                 raw = None
         decoded = decode_image_bytes(raw, max_px=max_px, suffix=suffix) if raw else None
-        self.store_decoded(target, decoded)
+        self.store_decoded(target, decoded, raw_bytes=raw if decoded is not None else None)
         return decoded

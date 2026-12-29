@@ -1130,6 +1130,488 @@ def test_markdown_table_multiline_wrap_alignment_and_narrow_cards() -> None:
     assert all(_disp_width(p) <= 40 for _, p, _ in card_rows)
 
 
+def test_native_hd_graphics_probe_encoders_and_flicker_free_sync(tmp_path: Path, monkeypatch: Any) -> None:
+    import io
+
+    from agyd.media import DecodedImage
+    from agyd.term_gfx import (
+        TerminalGraphicsCaps,
+        encode_iterm2_place,
+        encode_kitty_clear,
+        encode_kitty_place,
+        encode_kitty_transmit,
+        encode_rgb24_as_png,
+        encode_sixel_place,
+        fit_image_cells,
+        parse_probe_responses,
+        prepare_png_bytes,
+    )
+    from agyd.tui import AgydTUI
+
+    # 1) Active TTY probe parsing across Kitty, Ghostty, iTerm2, Windows Terminal Sixel, and plain Terminal
+    c_kitty = parse_probe_responses("\x1b_Gi=31;OK\x1b\\\x1b[6;22;11t\x1bP>|kitty(0.37)\x1b\\\x1b[?62;c")
+    assert c_kitty.protocol == "kitty" and (c_kitty.cell_w_px, c_kitty.cell_h_px) == (11, 22)
+
+    c_iterm = parse_probe_responses("\x1b[6;20;10t\x1bP>|iTerm2 3.5.10\x1b\\\x1b[?62;4c")
+    assert c_iterm.protocol == "iterm2" and c_iterm.cell_w_px == 10
+
+    c_wt = parse_probe_responses("\x1b[6;18;9t\x1bP>|Windows Terminal 1.22\x1b\\\x1b[?61;4;6;7c")
+    assert c_wt.protocol == "sixel" and c_wt.badge == "Sixel HD"
+
+    c_plain = parse_probe_responses("\x1b[?1;2c")
+    assert c_plain.protocol == "quad" and not c_plain.is_native
+
+    # 2) True aspect-ratio cell fitting
+    cols, rows = fit_image_cells(1600, 900, max_cols=64, max_rows=18, cell_w_px=10, cell_h_px=20)
+    assert cols == 64 and rows == 18
+
+    # 3) Pure-Python PNG encoder + Kitty/iTerm2/Sixel encoders (both Pillow & pure-Python fallback)
+    rgb = bytes([255, 60, 40] * 32 + [40, 180, 255] * 32)  # 8x8 two-tone RGB24
+    dec = DecodedImage(width=8, height=8, rgb=rgb, src_width=8, src_height=8)
+    png_raw = encode_rgb24_as_png(rgb, 8, 8)
+    assert png_raw.startswith(b"\x89PNG\r\n\x1a\n")
+
+    prep = prepare_png_bytes(png_raw, dec)
+    assert prep is not None and prep[1:] == (8, 8)
+
+    kt = encode_kitty_transmit(101, png_raw)
+    assert "\x1b_Ga=t,f=100,i=101,q=2,m=0;" in kt
+    kp = encode_kitty_place(101, 1, row=4, col=10, cols=20, rows=6, src_x=0, src_y=2, src_w=8, src_h=4)
+    assert "\x1b[5;11H" in kp and "a=p,i=101,p=1,c=20,r=6,C=1,q=2,x=0,y=2,w=8,h=4" in kp
+    assert encode_kitty_clear(free_data=False) == "\x1b_Ga=d,d=a,q=2\x1b\\"
+    assert encode_kitty_clear(free_data=True) == "\x1b_Ga=d,d=A,q=2\x1b\\"
+
+    it2 = encode_iterm2_place(png_raw, row=2, col=5, cols=20, rows=8)
+    assert "\x1b[3;6H" in it2 and "\x1b]1337;File=inline=1;" in it2
+
+    sx_pillow = encode_sixel_place(png_raw, dec, row=1, col=2, target_w=36, target_h=24)
+    assert "\x1b[2;3H\x1bP0;1q\"1;1;36;22" in sx_pillow and sx_pillow.endswith("\x1b\\")
+    sx_pure = encode_sixel_place(None, dec, row=1, col=2, target_w=36, target_h=24)
+    assert "\x1b[2;3H\x1bP0;1q\"1;1;36;22" in sx_pure and sx_pure.endswith("\x1b\\")
+
+    # 4) End-to-end AgydTUI inline img_slot generation & flicker-free differential sync
+    img_path = tmp_path / "shot.png"
+    img_path.write_bytes(png_raw)
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    app.gfx_caps = TerminalGraphicsCaps(protocol="kitty", cell_w_px=10, cell_h_px=20, auto_detected="kitty")
+    app.image_cache.store_decoded(str(img_path), dec, raw_bytes=png_raw)
+
+    lines = app.render_inline_image(str(img_path), "shot.png", width=60)
+    slot_tags = [tag for tag, _, _ in lines if tag.startswith("img_slot:")]
+    assert len(slot_tags) >= 2
+    assert "Kitty HD" in lines[0][1]
+
+    written = io.StringIO()
+    monkeypatch.setattr("agyd.tui.sys.stdout", written)
+    slots = [
+        {
+            "slot_id": "0",
+            "target": str(img_path),
+            "row": 5,
+            "col": 38,
+            "cols": 16,
+            "clip_top": 0,
+            "vis_rows": 4,
+            "total_rows": 4,
+        }
+    ]
+    app._sync_native_graphics(None, slots)  # type: ignore[arg-type]
+    # Wait briefly for non-blocking off-thread PNG prep to complete, then flush
+    import time as _t
+
+    deadline = _t.monotonic() + 2.0
+    while app._gfx_encode_pending and _t.monotonic() < deadline:
+        _t.sleep(0.01)
+    app._sync_native_graphics(None, slots)  # type: ignore[arg-type]
+    first_out = written.getvalue()
+    assert "\x1b_Ga=t,f=100," in first_out and "a=p," in first_out
+
+    # Second identical 90ms frame must emit ZERO bytes (flicker-free!)
+    written.truncate(0)
+    written.seek(0)
+    app._sync_native_graphics(None, slots)  # type: ignore[arg-type]
+    assert written.getvalue() == ""
+
+    # Uploaded Kitty images move in lockstep on scroll (ZERO blink, ZERO re-upload, 45B a=p only!)
+    app._on_chat_scrolled(None)
+    assert app._gfx_awaiting_settle is False
+    slots_scrolled = [{**slots[0], "row": 4, "clip_top": 1, "vis_rows": 3}]
+    app._sync_native_graphics(None, slots_scrolled)  # type: ignore[arg-type]
+    scroll_out = written.getvalue()
+    assert "a=t," not in scroll_out and "a=p," in scroll_out and "y=2," in scroll_out
+
+    # Sixel scrolling debounces redraw until scroll settles (zero SSH flood!) & erases old rects cleanly
+    app.gfx_caps = TerminalGraphicsCaps(protocol="sixel", cell_w_px=10, cell_h_px=20, auto_detected="sixel")
+    app._last_gfx_slots = ((str(img_path), 5, 38, 16, 0, 4, 4),)
+    written.truncate(0)
+    written.seek(0)
+    app._on_chat_scrolled(None)
+    assert app._gfx_awaiting_settle is True
+    assert "\x1b[6;39H" + (" " * 18) in written.getvalue()  # includes +2 safety margin
+    written.truncate(0)
+    written.seek(0)
+    app._sync_native_graphics(None, slots_scrolled)  # type: ignore[arg-type]
+    assert written.getvalue() == ""  # deferred during active scroll!
+
+    # Switching pages under Sixel explicitly erases old cell rects & requests clearok (zero ghosting!)
+    app._last_gfx_slots = ((str(img_path), 5, 38, 16, 0, 4, 4),)
+    written.truncate(0)
+    written.seek(0)
+    app._reset_page_graphics(clearok=True)
+    erase_out = written.getvalue()
+    assert "\x1b[6;39H" + (" " * 18) in erase_out
+    assert app._last_gfx_slots == () and app._gfx_force_clearok is True
+
+    # 5) Markdown artifact viewer (`run_artifact_modal`) renders carousel & inline images via native HD slots
+    from unittest import mock
+
+    from agyd import tui_popups
+    from agyd.markdown import render_markdown_document
+
+    md_doc = (
+        "# Walkthrough\n\n"
+        "````carousel\n"
+        f"![Hero Shot]({img_path})\n"
+        "<!-- slide -->\n"
+        f"- Bullet image: ![Second]({img_path})\n"
+        "````\n"
+    )
+    app._frame_img_seq = 0
+    md_lines = render_markdown_document(
+        md_doc,
+        width=70,
+        image_renderer=lambda u, a, w: app.render_inline_image(u, a, w, allow_native=True),
+    )
+    md_slots = [t for t, _, _ in md_lines if t.startswith("img_slot:")]
+    assert len(md_slots) >= 4  # both carousel images rendered as native HD slots
+    assert not any("````" in p for _, p, _ in md_lines)
+
+    class FakeModalWin:
+        def getmaxyx(self) -> tuple[int, int]:
+            return (24, 90)
+
+        def addstr(self, *a: Any, **k: Any) -> None:
+            pass
+
+        def erase(self) -> None:
+            pass
+
+        def refresh(self) -> None:
+            pass
+
+        def touchwin(self) -> None:
+            pass
+
+        def keypad(self, *a: Any) -> None:
+            pass
+
+        def timeout(self, *a: Any) -> None:
+            pass
+
+    synced_slots: list[list[dict[str, Any]]] = []
+    clicked_imgs: list[str] = []
+    cleared_calls: list[int] = []
+    fw = FakeModalWin()
+    with mock.patch.object(tui_popups, "_make_modal", return_value=(fw, 3, 5)), \
+         mock.patch.object(tui_popups, "read_term_event", side_effect=[("MOUSE", (12, 7, "left")), ("ESC", None)]), \
+         mock.patch.object(tui_popups.curses, "curs_set"), \
+         mock.patch.object(tui_popups.curses, "color_pair", return_value=0):
+        tui_popups.run_artifact_modal(
+            fw,  # type: ignore[arg-type]
+            "walkthrough.md",
+            md_doc,
+            image_renderer=lambda u, a, w: app.render_inline_image(u, a, w, allow_native=True),
+            on_before_render=lambda: setattr(app, "_frame_img_seq", 0),
+            native_sync=lambda _w, sl: synced_slots.append(sl),
+            native_clear=lambda: cleared_calls.append(1),
+            on_image_click=lambda u: clicked_imgs.append(u),
+        )
+    assert synced_slots and len(synced_slots[0]) >= 1
+    assert synced_slots[0][0]["target"] == str(img_path)
+    assert synced_slots[0][0]["col"] == 5 + 2 + 2  # modal mx(5) + inner margin(2) + '│ '(2)
+    assert clicked_imgs == [str(img_path)]
+    assert len(cleared_calls) >= 2  # cleared before lightbox + on modal exit
+
+    # 6) Wheel event coalescing drains burst wheel ticks without dropping trailing keypresses
+    class BurstWin:
+        def __init__(self, seq: str) -> None:
+            self.seq = list(seq)
+
+        def get_wch(self) -> str:
+            if not self.seq:
+                raise __import__("curses").error()
+            return self.seq.pop(0)
+
+        def nodelay(self, flag: bool) -> None:
+            pass
+
+        def timeout(self, ms: int) -> None:
+            pass
+
+    bw = BurstWin("\x1b[<65;40;10M\x1b[<65;40;10M\x1b[<65;40;10Mq")
+    ev0, val0 = tui_popups.read_term_event(bw)  # type: ignore[arg-type]
+    assert ev0 == "MOUSE" and val0[2] == "wheel_down"
+    ticks = tui_popups.coalesce_wheel_events(bw, "wheel_down", default_timeout=60)  # type: ignore[arg-type]
+    assert ticks == 3
+    # Trailing 'q' must be preserved and returned on the very next read!
+    assert tui_popups.read_term_event(bw) == ("KEY", "q")  # type: ignore[arg-type]
+
+
+def test_multiline_paste_coalescing_bracketed_chunked_and_unbracketed(tmp_path: Path, monkeypatch: Any) -> None:
+    import curses
+
+    from agyd.tui import AgydTUI
+    from agyd.tui_popups import read_term_event
+
+    class FakeWin:
+        def __init__(self, seq: str) -> None:
+            self.seq = list(seq)
+
+        def get_wch(self) -> str:
+            if not self.seq:
+                raise curses.error()
+            return self.seq.pop(0)
+
+        def nodelay(self, flag: bool) -> None:
+            pass
+
+        def timeout(self, ms: int) -> None:
+            pass
+
+    # 1) Back-to-back chunked bracketed paste (Windows Terminal / ConPTY split) coalesces into ONE PASTE
+    w_chunked = FakeWin("\x1b[200~line1\rline2\x1b[201~\x1b[200~\rline3\r\x1b[201~")
+    assert read_term_event(w_chunked) == ("PASTE", "line1\rline2\rline3\r")  # type: ignore[arg-type]
+
+    # 2) Unbracketed multi-line paste (terminal doesn't emit ESC[200~) coalesces into ONE PASTE without auto-sending
+    w_unb = FakeWin("err line 1\rerr line 2\tcol\rerr line 3\r")
+    assert read_term_event(w_unb) == ("PASTE", "err line 1\rerr line 2\tcol\rerr line 3\r")  # type: ignore[arg-type]
+
+    # 3) Plain human Enter with nothing trailing stays KEY('\r') to submit normally
+    w_enter = FakeWin("\r")
+    assert read_term_event(w_enter) == ("KEY", "\r")  # type: ignore[arg-type]
+
+    # 4) Fast 2-key sidebar press ('jj') stays separate KEYs (never hijacked as PASTE!)
+    w_jj = FakeWin("jj")
+    assert read_term_event(w_jj) == ("KEY", "j")  # type: ignore[arg-type]
+    assert read_term_event(w_jj) == ("KEY", "j")  # type: ignore[arg-type]
+
+    # 5) Char followed immediately by Left Arrow preserves the arrow escape cleanly
+    w_arr = FakeWin("a\x1b[D")
+    assert read_term_event(w_arr) == ("KEY", "a")  # type: ignore[arg-type]
+    assert read_term_event(w_arr) == ("KEY", curses.KEY_LEFT)  # type: ignore[arg-type]
+
+    # 6) AgydTUI absorbs stray trailing CR immediately after PASTE without premature submit, then sends ONE combined message
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    app.active_id = "conv-paste"
+    sent: list[str] = []
+    monkeypatch.setattr(app, "_async_send", lambda text, immediate=False: sent.append(text))
+
+    app._handle_event(None, "PASTE", "first\rsecond\tindented\rthird")  # type: ignore[arg-type]
+    assert sent == []
+    assert app.input_buf.text == "first\nsecond  indented\nthird"
+    # Stray CR 10ms after paste inserts newline instead of auto-sending
+    app._handle_event(None, "KEY", "\r")  # type: ignore[arg-type]
+    assert sent == []
+    # Deliberate human Enter (>200ms later) sends everything as ONE single message!
+    app._last_paste_at -= 1.0
+    app._handle_event(None, "KEY", "\r")  # type: ignore[arg-type]
+    assert sent == ["first\nsecond  indented\nthird"]
+
+
+def test_clickable_markdown_links_hub_file_uris_and_artifact_open(tmp_path: Path, monkeypatch) -> None:
+    import urllib.parse
+
+    from agyd.client import AgydClient
+    from agyd.config import AgydConfig
+    from agyd.formatters import render_chat_rows
+    from agyd.markdown import extract_local_file_path, parse_inline_spans
+    from agyd.tui import AgydTUI
+    from agyd.tui_actions import action_open_markdown, resolve_local_markdown_path
+
+    doc_dir = tmp_path / "docs"
+    doc_dir.mkdir()
+    bom_md = doc_dir / "bom-specs-and-prices.zh-CN.md"
+    bom_md.write_text("# BOM Specs\n\n- PCB: $5\n", encoding="utf-8")
+    plan_md = doc_dir / "plan.md"
+    plan_md.write_text("# Plan\n\nSee [bom](bom-specs-and-prices.zh-CN.md)\n", encoding="utf-8")
+
+    # 1) Both file:// and Hub *-file://open?path=... decode cleanly into md_file:<path> spans
+    hub_uri = f"agy-file://open?path={urllib.parse.quote(str(bom_md))}"
+    assert extract_local_file_path(hub_uri) == str(bom_md)
+    spans = parse_inline_spans(
+        f"See [bom-specs-and-prices.zh-CN.md]({hub_uri}), [plan.md](file://{plan_md}#L1-L2), "
+        f"[app.py](file:///tmp/app.py), [web](https://example.com)"
+    )
+    md_targets = [st[8:] for st, _ in spans if st.startswith("md_file:")]
+    assert md_targets == [str(bom_md), str(plan_md)]
+    assert any(st == "file" and tx == "app.py" for st, tx in spans)
+    assert any(st == "link" for st, _ in spans)
+
+    # 2) render_chat_rows preserves md_file spans in Hub `blocks` AND per-artifact paths on artifact cards
+    msgs = [
+        {
+            "role": "assistant",
+            "step_index": 10,
+            "text": f"- **采购清单**：[bom-specs-and-prices.zh-CN.md](file://{bom_md})",
+            "blocks": [
+                {
+                    "kind": "list",
+                    "ordered": False,
+                    "items": [f"**采购清单**：[bom-specs-and-prices.zh-CN.md]({hub_uri})"],
+                }
+            ],
+            "artifacts": [{"path": str(plan_md), "filename": "plan.md", "request_feedback": False}],
+        }
+    ]
+    rows = render_chat_rows(msgs, 90)
+    assert any(any(st == f"md_file:{bom_md}" for st, _ in sp) for _, _, sp in rows)
+    assert any(tag == f"artifact:{plan_md}" for tag, _, _ in rows)
+
+    # 3) Clicking opens local `.md` (absolute, Hub URI, or relative) in run_artifact_modal
+    assert resolve_local_markdown_path(hub_uri) == bom_md
+    assert resolve_local_markdown_path("bom-specs-and-prices.zh-CN.md", [doc_dir]) == bom_md
+
+    opened: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "agyd.tui_actions.run_artifact_modal",
+        lambda _stdscr, fname, content, **kw: (opened.append((fname, content)), None)[1],
+    )
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    app.active_id = "conv-md"
+    app.detail = {"workspace_path": str(doc_dir)}
+
+    action_open_markdown(app, None, hub_uri)  # type: ignore[arg-type]
+    action_open_markdown(app, None, "plan.md")  # type: ignore[arg-type]
+    assert opened == [
+        ("bom-specs-and-prices.zh-CN.md", "# BOM Specs\n\n- PCB: $5\n"),
+        ("plan.md", "# Plan\n\nSee [bom](bom-specs-and-prices.zh-CN.md)\n"),
+    ]
+
+
+def test_local_transcript_history_backfill_and_pagination_to_step_zero(tmp_path: Path, monkeypatch) -> None:
+    from agyd.client import AgydClient
+    from agyd.config import AgydConfig
+    from agyd.transcript import load_transcript_messages, load_transcript_page_before, merge_hub_with_local_transcript
+    from agyd.tui import AgydTUI
+
+    cid = "conv-long-history"
+    logs_dir = tmp_path / cid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+
+    compact_rows: list[dict[str, Any]] = []
+    full_rows: list[dict[str, Any]] = []
+    step = 0
+    for turn in range(12):
+        u_entry = {
+            "step_index": step,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": f"2026-12-29T02:{turn:02d}:00Z",
+            "content": f"<USER_REQUEST>\nQuestion {turn}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>",
+        }
+        compact_rows.append(u_entry)
+        full_rows.append(u_entry)
+        step += 1
+
+        # Intermediate tool-only planner turn + generic tool output
+        t_entry = {
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": f"2026-12-29T02:{turn:02d}:05Z",
+            "model": "gemini-4-neon-xhigh",
+            "thinking": f"Thinking for turn {turn}",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"echo {turn}"}}],
+        }
+        compact_rows.append(t_entry)
+        full_rows.append(t_entry)
+        step += 1
+
+        g_entry = {"step_index": step, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "ok"}
+        compact_rows.append(g_entry)
+        full_rows.append(g_entry)
+        step += 1
+
+        # Final assistant reply; mark turn 5 as truncated in compact to verify transcript_full lookup
+        a_compact = {
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": f"2026-12-29T02:{turn:02d}:10Z",
+            "model": "gemini-4-neon-xhigh",
+            "content": f"Answer {turn} truncated..." if turn == 5 else f"Answer {turn}",
+        }
+        a_full = dict(a_compact)
+        if turn == 5:
+            a_compact["truncated_fields"] = ["content"]
+            a_full["content"] = "Answer 5 FULL UNTRUNCATED CONTENT"
+        compact_rows.append(a_compact)
+        full_rows.append(a_full)
+        step += 1
+
+    (logs_dir / "transcript.jsonl").write_text("\n".join(json.dumps(r) for r in compact_rows) + "\n", encoding="utf-8")
+    (logs_dir / "transcript_full.jsonl").write_text("\n".join(json.dumps(r) for r in full_rows) + "\n", encoding="utf-8")
+
+    parsed = load_transcript_messages(cid, brain_root=tmp_path)
+    assert len(parsed) == 24  # 12 user + 12 assistant
+    assert parsed[0]["step_index"] == 0 and parsed[0]["text"] == "Question 0"
+    assert any(m.get("text") == "Answer 5 FULL UNTRUNCATED CONTENT" for m in parsed)
+    assert parsed[1]["tool_count"] == 1 and parsed[1]["tools"] == ["run_command"]
+
+    # Case A: Hub only returned a synthetic live tools bubble (`audio_fan` bug)
+    hub_tools_only = [{"role": "tools", "step_index": 1, "tools": ["run_command"] * 65, "tool_count": 65}]
+    m_msgs, m_min, m_more = merge_hub_with_local_transcript(
+        cid, hub_tools_only, hub_min_step=1, hub_has_more=False, target_min_msgs=8, brain_root=tmp_path
+    )
+    assert len(m_msgs) == 9  # 8 backfilled turns + 1 trailing live tools bubble
+    assert m_msgs[-1]["role"] == "tools" and m_msgs[-1]["tool_count"] == 65
+    assert m_more is True and m_min > 0
+
+    # Case B: Hub returned only the last 2 turns with `has_more=False` (`pm6` bug)
+    last_two = parsed[-2:]
+    m2, min2, more2 = merge_hub_with_local_transcript(
+        cid, last_two, hub_min_step=last_two[0]["step_index"], hub_has_more=False, target_min_msgs=6, brain_root=tmp_path
+    )
+    assert len(m2) == 6 and more2 is True
+
+    # Paginate backward all the way to step 0
+    page1 = load_transcript_page_before(cid, before_step=min2, limit=10, brain_root=tmp_path)
+    assert page1 is not None and len(page1["messages"]) == 10 and page1["has_more"] is True
+    page2 = load_transcript_page_before(cid, before_step=page1["min_step"], limit=10, brain_root=tmp_path)
+    assert page2 is not None and page2["min_step"] == 0 and page2["has_more"] is False
+    assert page2["messages"][0]["text"] == "Question 0"
+
+    # Case C: AgydTUI detail_ok preserves loaded older messages across background refresh and handles min_step=0
+    monkeypatch.setattr("agyd.transcript._DEFAULT_BRAIN_ROOT", tmp_path)
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    app.active_id = cid
+    app.events.put(("detail_ok", ({"id": cid, "messages": hub_tools_only, "min_step": 1, "max_step": 1, "has_more": False}, False)))
+    app._drain_events()
+    assert len(app.messages) == 25  # all 24 transcript msgs (<=30 target) + trailing tools bubble
+    assert app.min_step == 0 and app.has_more is False
+
+    # Verify older_ok accepts min_step == 0 without falling back to old non-zero min_step
+    app.min_step = 8
+    app.has_more = True
+    app.messages = list(parsed[-4:])
+    app.events.put(("older_ok", (cid, {"messages": parsed[:2], "min_step": 0, "has_more": False})))
+    app._drain_events()
+    assert app.min_step == 0 and app.has_more is False
+    assert app.messages[0]["step_index"] == 0
+
+
+
+
+
+
+
 
 
 

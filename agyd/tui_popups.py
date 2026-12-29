@@ -6,7 +6,7 @@ import curses
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .formatters import char_width, display_width, format_question_answers, truncate_width, wrap_cjk
 from .i18n import tr
@@ -90,9 +90,236 @@ def _decode_extended_key(cp: int, mod_raw: int, *, shifted_cp: int | None = None
     return ("NONE", None)
 
 
+_PENDING_EVENTS: dict[int, list[tuple[str, Any]]] = {}
+_PENDING_RAW: dict[int, list[Any]] = {}
+
+
+def _raw_get_wch(win: curses.window) -> Any:
+    rq = _PENDING_RAW.get(id(win))
+    if rq:
+        ch = rq.pop(0)
+        if not rq:
+            _PENDING_RAW.pop(id(win), None)
+        return ch
+    return win.get_wch()
+
+
+def _raw_push_front(win: curses.window, items: list[Any]) -> None:
+    if not items:
+        return
+    rq = _PENDING_RAW.setdefault(id(win), [])
+    rq[:0] = items
+
+
+def coalesce_wheel_events(
+    win: curses.window,
+    mkind: str,
+    *,
+    max_extra: int = 8,
+    default_timeout: int = -1,
+) -> int:
+    """Drain consecutive queued wheel events in one tick without losing any other input event."""
+    count = 1
+    try:
+        win.nodelay(True)
+    except Exception:
+        return 1
+    try:
+        for _ in range(max_extra):
+            ev, val = read_term_event(win, default_timeout=0)
+            if ev == "NONE":
+                break
+            if ev == "MOUSE" and isinstance(val, tuple) and len(val) == 3 and val[2] == mkind:
+                count += 1
+            else:
+                _PENDING_EVENTS.setdefault(id(win), []).append((ev, val))
+                break
+    finally:
+        try:
+            win.nodelay(False)
+            win.timeout(default_timeout)
+        except Exception:
+            pass
+    return count
+
+
+def _read_bracketed_paste_body(win: curses.window, *, max_chars: int = 262144) -> str:
+    """Read characters inside ESC[200~ ... ESC[201~ safely over SSH (merging back-to-back paste chunks)."""
+    pasted: list[str] = []
+    while len(pasted) < max_chars:
+        # Generous 500ms tolerance for SSH / Windows Terminal chunked paste pauses
+        win.timeout(500)
+        try:
+            pc = _raw_get_wch(win)
+        except curses.error:
+            break
+        if pc == "\x1b":
+            tail: list[str] = []
+            win.timeout(50)
+            for _ in range(6):
+                try:
+                    tc = _raw_get_wch(win)
+                except curses.error:
+                    break
+                if tc == "\x1b":
+                    _raw_push_front(win, [tc])
+                    break
+                if isinstance(tc, str):
+                    tail.append(tc)
+                    if tc == "~":
+                        break
+            joined_tail = "".join(tail)
+            if joined_tail == "[201~":
+                # Some terminals (e.g. Windows Terminal / ConPTY) split large pastes into
+                # back-to-back ESC[200~...ESC[201~ brackets; peek briefly to coalesce them!
+                win.timeout(45)
+                try:
+                    nxt = _raw_get_wch(win)
+                except curses.error:
+                    break
+                if nxt == "\x1b":
+                    hdr: list[str] = []
+                    win.timeout(35)
+                    for _ in range(6):
+                        try:
+                            hc = _raw_get_wch(win)
+                        except curses.error:
+                            break
+                        if isinstance(hc, str):
+                            hdr.append(hc)
+                            if ("A" <= hc <= "Z") or ("a" <= hc <= "z") or hc == "~":
+                                break
+                    if "".join(hdr) == "[200~":
+                        continue
+                    _raw_push_front(win, ["\x1b", *hdr])
+                    break
+                _raw_push_front(win, [nxt])
+                break
+            pasted.append("\x1b" + joined_tail)
+        elif isinstance(pc, str):
+            pasted.append(pc)
+    return "".join(pasted)
+
+
+def _drain_unbracketed_burst(win: curses.window, first_key: str, *, default_timeout: int) -> tuple[str, Any]:
+    """Detect & merge unbracketed multi-line/bulk pastes without affecting human typing or sidebar navigation."""
+    buf: list[str] = [first_key]
+    saw_linebreak = first_key in ("\r", "\n")
+    saw_tab = first_key == "\t"
+
+    def _accept_char(ch: Any) -> bool:
+        nonlocal saw_linebreak, saw_tab
+        if isinstance(ch, str) and (ch in ("\r", "\n", "\t") or ch.isprintable()):
+            buf.append(ch)
+            if ch in ("\r", "\n"):
+                saw_linebreak = True
+            elif ch == "\t":
+                saw_tab = True
+            return True
+        return False
+
+    def _peek_esc_seq() -> tuple[str, list[str]]:
+        win.timeout(25)
+        esc_rest: list[str] = []
+        for _ in range(8):
+            try:
+                ec = _raw_get_wch(win)
+            except curses.error:
+                break
+            if isinstance(ec, str):
+                esc_rest.append(ec)
+                if ("A" <= ec <= "Z") or ("a" <= ec <= "z") or ec == "~":
+                    break
+            else:
+                _raw_push_front(win, [ec])
+                break
+        return "".join(esc_rest), esc_rest
+
+    # For plain Enter (\r), peek 35ms to see if paste text immediately follows it over SSH;
+    # for normal printable keys, peek non-blocking (0ms overhead for human typing!).
+    try:
+        if first_key == "\r":
+            win.timeout(35 if default_timeout != 0 else 10)
+        else:
+            win.nodelay(True)
+
+        try:
+            nxt = _raw_get_wch(win)
+        except curses.error:
+            return ("KEY", first_key)
+
+        if nxt == "\x1b":
+            code_s, esc_rest = _peek_esc_seq()
+            if code_s == "[200~":
+                buf.append(_read_bracketed_paste_body(win))
+                return ("PASTE", "".join(buf))
+            _raw_push_front(win, ["\x1b", *esc_rest])
+            return ("KEY", first_key)
+        if not _accept_char(nxt):
+            _raw_push_front(win, [nxt])
+            return ("KEY", first_key)
+
+        # Drain any further immediately queued characters (0ms)
+        win.nodelay(True)
+        while len(buf) < 65536:
+            try:
+                ch = _raw_get_wch(win)
+            except curses.error:
+                break
+            if ch == "\x1b":
+                code_s, esc_rest = _peek_esc_seq()
+                if code_s == "[200~":
+                    buf.append(_read_bracketed_paste_body(win))
+                    saw_linebreak = True
+                    win.nodelay(True)
+                    continue
+                _raw_push_front(win, ["\x1b", *esc_rest])
+                break
+            if not _accept_char(ch):
+                _raw_push_front(win, [ch])
+                break
+
+        is_paste = saw_linebreak or (saw_tab and len(buf) >= 2) or len(buf) >= 12
+        if not is_paste:
+            # Short printable burst (e.g. CJK IME phrase or rapid 'jj' in sidebar): preserve as normal KEYs
+            if len(buf) > 1:
+                _raw_push_front(win, list(buf[1:]))
+            return ("KEY", buf[0])
+
+        # Confirmed unbracketed paste! Keep draining across brief SSH packet gaps (50ms quiet settles it)
+        win.timeout(50)
+        while len(buf) < 65536:
+            try:
+                ch = _raw_get_wch(win)
+            except curses.error:
+                break
+            if ch == "\x1b":
+                code_s, esc_rest = _peek_esc_seq()
+                if code_s == "[200~":
+                    buf.append(_read_bracketed_paste_body(win))
+                    win.timeout(50)
+                    continue
+                if code_s == "[201~":
+                    win.timeout(50)
+                    continue
+                _raw_push_front(win, ["\x1b", *esc_rest])
+                break
+            if not _accept_char(ch):
+                _raw_push_front(win, [ch])
+                break
+
+        return ("PASTE", "".join(buf))
+    finally:
+        try:
+            win.nodelay(False)
+            win.timeout(default_timeout)
+        except Exception:
+            pass
+
+
 def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[str, Any]:
     """Read a normalized event from curses supporting SGR 1006 mouse (>95 cols!), legacy KEY_MOUSE,
-    bracketed paste, Shift/Alt/Ctrl+Enter, Alt+Up/Down, and plain Esc.
+    bracketed & unbracketed burst paste, Shift/Alt/Ctrl+Enter, Alt+Up/Down, and plain Esc.
 
     Returns one of:
       - ("NONE", None) on timeout
@@ -101,8 +328,14 @@ def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[s
       - ("ALT_ENTER" | "SHIFT_ENTER" | "CTRL_ENTER" | "ALT_UP" | "ALT_DOWN" | "ESC", None)
       - ("KEY", key)
     """
+    pq = _PENDING_EVENTS.get(id(win))
+    if pq:
+        item = pq.pop(0)
+        if not pq:
+            _PENDING_EVENTS.pop(id(win), None)
+        return item
     try:
-        key = win.get_wch()
+        key = _raw_get_wch(win)
     except curses.error:
         return ("NONE", None)
 
@@ -120,12 +353,15 @@ def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[s
         return ("NONE", None)
 
     if key != "\x1b":
+        if isinstance(key, str) and (key in ("\r", "\t") or key.isprintable()):
+            return _drain_unbracketed_burst(win, key, default_timeout=default_timeout)
         return ("KEY", key)
 
-    win.nodelay(True)
+    # Allow brief SSH packet-split tolerance between ESC and '[' / 'O' / Alt-key
+    win.timeout(15)
     try:
         try:
-            ch1 = win.get_wch()
+            ch1 = _raw_get_wch(win)
         except curses.error:
             return ("ESC", None)
         if ch1 in ("\r", "\n"):
@@ -136,7 +372,7 @@ def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[s
             # SS3 function keys (e.g. \x1bOP=F1, \x1bOQ=F2, \x1bOR=F3) when raw/nodelay catches them
             win.timeout(20)
             try:
-                ch2 = win.get_wch()
+                ch2 = _raw_get_wch(win)
             except curses.error:
                 return ("ESC", None)
             ss3 = {"P": curses.KEY_F1, "Q": curses.KEY_F2, "R": curses.KEY_F3, "S": curses.KEY_F4}
@@ -151,7 +387,7 @@ def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[s
         seq: list[str] = []
         for _ in range(32):
             try:
-                c = win.get_wch()
+                c = _raw_get_wch(win)
             except curses.error:
                 break
             if not isinstance(c, str):
@@ -181,32 +417,9 @@ def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[s
             return ("NONE", None)
 
         if code == "200~":
-            pasted: list[str] = []
-            win.timeout(80)
-            while True:
-                try:
-                    pc = win.get_wch()
-                except curses.error:
-                    break
-                if pc == "\x1b":
-                    tail: list[str] = []
-                    win.nodelay(True)
-                    for _ in range(6):
-                        try:
-                            tc = win.get_wch()
-                        except curses.error:
-                            break
-                        if isinstance(tc, str):
-                            tail.append(tc)
-                            if tc == "~":
-                                break
-                    win.timeout(80)
-                    if "".join(tail) == "[201~":
-                        break
-                    pasted.append("\x1b" + "".join(tail))
-                elif isinstance(pc, str):
-                    pasted.append(pc)
-            return ("PASTE", "".join(pasted))
+            return ("PASTE", _read_bracketed_paste_body(win))
+        if code == "201~":
+            return ("NONE", None)
 
         km = _KITTY_CSI_U_RE.match(code)
         if km:
@@ -292,6 +505,23 @@ def _is_close_click(rel_y: int, rel_x: int, mh: int, mw: int) -> bool:
     return rel_y == 0 and rel_x >= mw - 6
 
 
+_BEFORE_MODAL_HOOK: Callable[[], None] | None = None
+
+
+def set_before_modal_hook(hook: Callable[[], None] | None) -> None:
+    """Register a callback run before opening any modal/dropdown (clears native graphics overlays)."""
+    global _BEFORE_MODAL_HOOK
+    _BEFORE_MODAL_HOOK = hook
+
+
+def _run_before_modal_hook() -> None:
+    if _BEFORE_MODAL_HOOK is not None:
+        try:
+            _BEFORE_MODAL_HOOK()
+        except Exception:
+            pass
+
+
 def _make_modal(
     stdscr: curses.window,
     height_ratio: float,
@@ -303,6 +533,7 @@ def _make_modal(
     min_h: int = 10,
     min_w: int = 44,
 ) -> tuple[curses.window, int, int]:
+    _run_before_modal_hook()
     sh, sw = stdscr.getmaxyx()
     mh = max(min_h, min(sh - 2, int(sh * height_ratio)))
     mw = max(min_w, min(sw - 4, int(sw * width_ratio)))
@@ -543,6 +774,7 @@ def run_dropdown_popover(
         else:
             my = max(1, min(sh - mh - 1, anchor_y))
 
+        _run_before_modal_hook()
         win = curses.newwin(mh, mw, my, mx)
         win.keypad(True)
         win.erase()
@@ -1056,59 +1288,102 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
             return HANDOFF_TO_DESKTOP_SENTINEL
 
 
-def _draw_modal_spans(win: curses.window, y: int, x: int, max_w: int, spans: list[tuple[str, str]]) -> None:
+def _draw_modal_spans(
+    win: curses.window,
+    y: int,
+    x: int,
+    max_w: int,
+    spans: list[tuple[str, str]],
+) -> list[tuple[int, int, str]]:
     cur_x = x
     end_x = x + max(0, max_w)
+    md_hits: list[tuple[int, int, str]] = []
     for style, text in spans:
-        if not text or cur_x >= end_x:
+        if cur_x >= end_x:
             break
+        if not text:
+            continue
         rem = end_x - cur_x
         piece = truncate_width(text, rem, ellipsis="") if display_width(text) > rem else text
         if not piece:
             break
+        pw = display_width(piece)
         _safe_addstr(win, y, cur_x, piece, resolve_span_attr(style))
-        cur_x += display_width(piece)
+        if style.startswith("md_file:") and pw > 0:
+            md_hits.append((cur_x, cur_x + pw - 1, style[8:]))
+        cur_x += pw
+    return md_hits
 
 
-def run_image_modal(stdscr: curses.window, title: str, grid: Any) -> None:
-    """Full-size terminal lightbox for a rendered Silex 2x2 Quadrant image grid."""
+def run_image_modal(
+    stdscr: curses.window,
+    title: str,
+    grid: Any,
+    *,
+    native_draw: Callable[[int, int, int, int], bool] | None = None,
+    native_clear: Callable[[], None] | None = None,
+    src_dims: tuple[int, int] | None = None,
+    proto_badge: str = "",
+) -> None:
+    """Full-size terminal lightbox supporting native HD graphics (Kitty/iTerm2/Sixel) and Quadrant fallback."""
     curses.curs_set(0)
-    while True:
-        dim_s = f" ({grid.src_width}×{grid.src_height})" if getattr(grid, "src_width", 0) else ""
-        win, my, mx = _make_modal(
-            stdscr,
-            0.88,
-            0.90,
-            f"🖼 {title}{dim_s}",
-            tr("pop.img.footer"),
-            border_pair=P_CYAN,
-        )
-        mh, mw = win.getmaxyx()
-        rows = list(getattr(grid, "span_rows", []) or [])
-        vis_h = max(2, mh - 4)
-        vis_w = max(8, mw - 4)
-        top_pad = max(0, (vis_h - len(rows)) // 2)
-        left_pad = max(0, (vis_w - int(getattr(grid, "cols", 0) or 0)) // 2)
-        for idx, row_spans in enumerate(rows[:vis_h]):
-            _draw_modal_spans(win, 2 + top_pad + idx, 2 + left_pad, vis_w - left_pad, row_spans)
-        win.refresh()
-        ev, val = read_term_event(win)
-        if ev == "NONE":
-            continue
-        if ev == "ESC":
-            return
-        if ev == "MOUSE":
-            cx, cy, mkind = val
-            if mkind == "left":
-                rel_y, rel_x = cy - my, cx - mx
-                if _is_close_click(rel_y, rel_x, mh, mw) or rel_y < 0 or rel_x < 0 or rel_y >= mh or rel_x >= mw:
-                    return
-            continue
-        if ev == "KEY":
-            if val == curses.KEY_RESIZE:
-                curses.update_lines_cols()
+    try:
+        while True:
+            sw_px, sh_px = src_dims if src_dims else (getattr(grid, "src_width", 0), getattr(grid, "src_height", 0))
+            dim_s = f" ({sw_px}×{sh_px})" if sw_px and sh_px else ""
+            proto_s = f" [{proto_badge}]" if proto_badge else ""
+            win, my, mx = _make_modal(
+                stdscr,
+                0.88,
+                0.90,
+                f"🖼 {title}{dim_s}{proto_s}",
+                tr("pop.img.footer"),
+                border_pair=P_CYAN,
+            )
+            mh, mw = win.getmaxyx()
+            vis_h = max(2, mh - 4)
+            vis_w = max(8, mw - 4)
+            used_native = False
+            if native_draw is not None:
+                win.refresh()
+                used_native = bool(native_draw(my + 2, mx + 2, vis_w, vis_h))
+            if not used_native:
+                rows = list(getattr(grid, "span_rows", []) or [])
+                top_pad = max(0, (vis_h - len(rows)) // 2)
+                left_pad = max(0, (vis_w - int(getattr(grid, "cols", 0) or 0)) // 2)
+                for idx, row_spans in enumerate(rows[:vis_h]):
+                    _draw_modal_spans(win, 2 + top_pad + idx, 2 + left_pad, vis_w - left_pad, row_spans)
+                win.refresh()
+            ev, val = read_term_event(win)
+            if ev == "NONE":
                 continue
-            return
+            if ev == "ESC":
+                return
+            if ev == "MOUSE":
+                cx, cy, mkind = val
+                if mkind == "left":
+                    rel_y, rel_x = cy - my, cx - mx
+                    if _is_close_click(rel_y, rel_x, mh, mw) or rel_y < 0 or rel_x < 0 or rel_y >= mh or rel_x >= mw:
+                        return
+                continue
+            if ev == "KEY":
+                if val == curses.KEY_RESIZE:
+                    curses.update_lines_cols()
+                    if native_clear is not None:
+                        native_clear()
+                    continue
+                return
+    finally:
+        if native_clear is not None:
+            try:
+                native_clear()
+            except Exception:
+                pass
+        try:
+            stdscr.clearok(True)
+            stdscr.touchwin()
+        except Exception:
+            pass
 
 
 def run_artifact_modal(
@@ -1118,74 +1393,206 @@ def run_artifact_modal(
     *,
     request_feedback: bool = False,
     image_renderer: ImageRenderer | None = None,
+    on_before_render: Callable[[], None] | None = None,
+    native_sync: Callable[[curses.window, list[dict[str, Any]]], None] | None = None,
+    native_clear: Callable[[], None] | None = None,
+    on_scroll: Callable[[curses.window], None] | None = None,
+    on_image_click: Callable[[str], None] | None = None,
+    on_md_click: Callable[[str], None] | None = None,
+    poll_ready: Callable[[], bool] | None = None,
 ) -> str | None:
-    """Scrollable rich-Markdown Artifact viewer with mouse wheel, inline images & Proceed button."""
+    """Scrollable rich-Markdown Artifact viewer with native HD inline images, zoom lightbox & Proceed button."""
     curses.curs_set(0)
     scroll = 0
-    while True:
-        footer = tr("pop.art.footer_fb") if request_feedback else tr("pop.art.footer")
-        win, my, mx = _make_modal(stdscr, 0.84, 0.88, f"📄 {filename}", footer, border_pair=P_CYAN)
-        mh, mw = win.getmaxyx()
-        rich_lines = render_markdown_document(content, max(16, mw - 5), image_renderer=image_renderer)
-        vis_h = max(4, mh - (6 if request_feedback else 4))
-        max_scroll = max(0, len(rich_lines) - vis_h)
-        scroll = max(0, min(scroll, max_scroll))
-        for i in range(vis_h):
-            if scroll + i >= len(rich_lines):
-                break
-            _, plain, spans = rich_lines[scroll + i]
-            if spans:
-                _draw_modal_spans(win, 2 + i, 2, mw - 4, spans)
-            else:
-                _safe_addstr(win, 2 + i, 2, plain, curses.color_pair(P_NORMAL))
-        btn_y = mh - 3
-        btn_zones: list[tuple[int, int, str]] = []
-        if request_feedback:
-            bx = 2
-            for bid, blbl, bpair in [("proceed", tr("pop.art.proceed"), P_BTN_ALLOW), ("changes", tr("pop.art.changes"), P_BTN_WARN)]:
-                bw = display_width(blbl)
-                _safe_addstr(win, btn_y, bx, blbl, curses.color_pair(bpair) | curses.A_BOLD)
-                btn_zones.append((bx, bx + bw - 1, bid))
-                bx += bw + 2
-        win.refresh()
-        ev, val = read_term_event(win)
-        if ev == "NONE":
-            continue
-        if ev == "ESC":
-            return None
-        if ev == "MOUSE":
-            cx, cy, mkind = val
-            if mkind == "wheel_up":
-                scroll = max(0, scroll - 3)
-            elif mkind == "wheel_down":
-                scroll = min(max_scroll, scroll + 3)
-            elif mkind == "left":
-                rel_y, rel_x = cy - my, cx - mx
-                if _is_close_click(rel_y, rel_x, mh, mw):
-                    return None
-                if request_feedback and rel_y == btn_y:
-                    for x1, x2, bid in btn_zones:
-                        if x1 <= rel_x <= x2:
-                            return bid
-            continue
-        key = val if ev == "KEY" else None
-        if key == curses.KEY_RESIZE:
-            curses.update_lines_cols()
-            continue
-        if key in ("\x1b", 27, "q", "\x03"):
-            return None
-        if request_feedback and key in ("p", "P"):
-            return "proceed"
-        if request_feedback and key in ("c", "C"):
-            return "changes"
-        if key in (curses.KEY_UP, "k"):
-            scroll = max(0, scroll - 1)
-        elif key in (curses.KEY_DOWN, "j"):
-            scroll = min(max_scroll, scroll + 1)
-        elif key == curses.KEY_PPAGE:
-            scroll = max(0, scroll - vis_h)
-        elif key == curses.KEY_NPAGE:
-            scroll = min(max_scroll, scroll + vis_h)
+    dirty = True
+    layout_dirty = True
+    cached_mw = -1
+    rich_lines: list[tuple[str, str, list[tuple[str, str]]]] = []
+    win: curses.window | None = None
+    my = mx = mh = mw = 0
+    vis_h = 4
+    max_scroll = 0
+    btn_y = 0
+    btn_zones: list[tuple[int, int, str]] = []
+    img_hit_rows: dict[int, str] = {}
+    md_hit_rows: dict[int, list[tuple[int, int, str]]] = {}
+    try:
+        while True:
+            if dirty or win is None:
+                footer = tr("pop.art.footer_fb") if request_feedback else tr("pop.art.footer")
+                win, my, mx = _make_modal(stdscr, 0.84, 0.88, f"📄 {filename}", footer, border_pair=P_CYAN)
+                mh, mw = win.getmaxyx()
+                if layout_dirty or mw != cached_mw:
+                    if on_before_render is not None:
+                        on_before_render()
+                    rich_lines = render_markdown_document(content, max(16, mw - 5), image_renderer=image_renderer)
+                    cached_mw = mw
+                    layout_dirty = False
+                vis_h = max(4, mh - (6 if request_feedback else 4))
+                max_scroll = max(0, len(rich_lines) - vis_h)
+                scroll = max(0, min(scroll, max_scroll))
+                visible_img_slots: dict[str, dict[str, Any]] = {}
+                img_hit_rows = {}
+                md_hit_rows = {}
+                for i in range(vis_h):
+                    if scroll + i >= len(rich_lines):
+                        break
+                    tag, plain, spans = rich_lines[scroll + i]
+                    ry_rel = 2 + i
+                    if spans:
+                        row_md_hits = _draw_modal_spans(win, ry_rel, 2, mw - 4, spans)
+                        if row_md_hits:
+                            md_hit_rows[ry_rel] = row_md_hits
+                    else:
+                        _safe_addstr(win, ry_rel, 2, plain, curses.color_pair(P_NORMAL))
+                    if tag.startswith("img_slot:"):
+                        parts = tag.split(":", 5)
+                        if len(parts) == 6:
+                            slot_id, sub_s, tot_s, cols_s, raw_img = parts[1], parts[2], parts[3], parts[4], parts[5]
+                            try:
+                                sub_row = int(sub_s)
+                                tot_rows = max(1, int(tot_s))
+                                slot_cols = max(1, int(cols_s))
+                            except ValueError:
+                                sub_row, tot_rows, slot_cols = 0, 1, 1
+                            bar_idx = plain.find("│ ")
+                            prefix_cols = display_width(plain[: bar_idx + 2]) if bar_idx >= 0 else 2
+                            abs_col = mx + 2 + prefix_cols
+                            draw_cols = min(slot_cols, max(1, (mx + mw - 2) - abs_col))
+                            rec = visible_img_slots.get(slot_id)
+                            if rec is None:
+                                visible_img_slots[slot_id] = {
+                                    "slot_id": slot_id,
+                                    "target": raw_img,
+                                    "row": my + ry_rel,
+                                    "col": abs_col,
+                                    "cols": draw_cols,
+                                    "clip_top": sub_row,
+                                    "vis_rows": 1,
+                                    "total_rows": tot_rows,
+                                }
+                            else:
+                                rec["vis_rows"] += 1
+                            img_hit_rows[ry_rel] = raw_img
+                    elif tag.startswith("img_preview:"):
+                        img_hit_rows[ry_rel] = tag.split(":", 1)[1]
+                btn_y = mh - 3
+                btn_zones = []
+                if request_feedback:
+                    bx = 2
+                    for bid, blbl, bpair in [("proceed", tr("pop.art.proceed"), P_BTN_ALLOW), ("changes", tr("pop.art.changes"), P_BTN_WARN)]:
+                        bw = display_width(blbl)
+                        _safe_addstr(win, btn_y, bx, blbl, curses.color_pair(bpair) | curses.A_BOLD)
+                        btn_zones.append((bx, bx + bw - 1, bid))
+                        bx += bw + 2
+                win.refresh()
+                if native_sync is not None:
+                    native_sync(win, list(visible_img_slots.values()))
+                dirty = False
+
+            win.timeout(60)
+            ev, val = read_term_event(win, default_timeout=60)
+            if ev == "NONE":
+                if poll_ready is not None and poll_ready():
+                    layout_dirty = True
+                    dirty = True
+                continue
+            if ev == "ESC":
+                return None
+            if ev == "MOUSE":
+                cx, cy, mkind = val
+                if mkind == "wheel_up":
+                    ticks = coalesce_wheel_events(win, "wheel_up", default_timeout=60)
+                    nxt = max(0, scroll - 3 * ticks)
+                    if nxt != scroll:
+                        scroll = nxt
+                        if on_scroll is not None:
+                            on_scroll(win)
+                        dirty = True
+                elif mkind == "wheel_down":
+                    ticks = coalesce_wheel_events(win, "wheel_down", default_timeout=60)
+                    nxt = min(max_scroll, scroll + 3 * ticks)
+                    if nxt != scroll:
+                        scroll = nxt
+                        if on_scroll is not None:
+                            on_scroll(win)
+                        dirty = True
+                elif mkind == "left":
+                    rel_y, rel_x = cy - my, cx - mx
+                    if _is_close_click(rel_y, rel_x, mh, mw):
+                        return None
+                    if request_feedback and rel_y == btn_y:
+                        for x1, x2, bid in btn_zones:
+                            if x1 <= rel_x <= x2:
+                                return bid
+                    if rel_y in img_hit_rows and on_image_click is not None:
+                        if native_clear is not None:
+                            native_clear()
+                        on_image_click(img_hit_rows[rel_y])
+                        try:
+                            stdscr.touchwin()
+                            stdscr.refresh()
+                        except Exception:
+                            pass
+                        dirty = True
+                    elif rel_y in md_hit_rows and on_md_click is not None:
+                        row_hits = md_hit_rows[rel_y]
+                        picked_md = next((u for x1, x2, u in row_hits if x1 <= rel_x <= x2), None)
+                        if picked_md is None and len(row_hits) == 1 and 2 <= rel_x < mw - 2:
+                            picked_md = row_hits[0][2]
+                        if picked_md:
+                            if native_clear is not None:
+                                native_clear()
+                            on_md_click(picked_md)
+                            try:
+                                stdscr.touchwin()
+                                stdscr.refresh()
+                            except Exception:
+                                pass
+                            dirty = True
+                continue
+            key = val if ev == "KEY" else None
+            if key == curses.KEY_RESIZE:
+                curses.update_lines_cols()
+                if native_clear is not None:
+                    native_clear()
+                layout_dirty = True
+                dirty = True
+                continue
+            if key in ("\x1b", 27, "q", "\x03"):
+                return None
+            if request_feedback and key in ("p", "P"):
+                return "proceed"
+            if request_feedback and key in ("c", "C"):
+                return "changes"
+            prev_s = scroll
+            if key in (curses.KEY_UP, "k"):
+                scroll = max(0, scroll - 1)
+            elif key in (curses.KEY_DOWN, "j"):
+                scroll = min(max_scroll, scroll + 1)
+            elif key == curses.KEY_PPAGE:
+                scroll = max(0, scroll - vis_h)
+            elif key == curses.KEY_NPAGE:
+                scroll = min(max_scroll, scroll + vis_h)
+            elif key in (curses.KEY_HOME, "g"):
+                scroll = 0
+            elif key in (curses.KEY_END, "G"):
+                scroll = max_scroll
+            if scroll != prev_s:
+                if on_scroll is not None:
+                    on_scroll(win)
+                dirty = True
+    finally:
+        if native_clear is not None:
+            try:
+                native_clear()
+            except Exception:
+                pass
+        try:
+            stdscr.clearok(True)
+            stdscr.touchwin()
+        except Exception:
+            pass
 
 
 def run_diff_modal(stdscr: curses.window, diff_data: dict[str, Any]) -> None:

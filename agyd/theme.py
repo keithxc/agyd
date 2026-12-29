@@ -253,6 +253,8 @@ def resolve_span_attr(style: str) -> int:
         return curses.color_pair(P_INLINE_CODE)
     if style == "file":
         return curses.color_pair(P_CYAN) | curses.A_BOLD
+    if style.startswith("md_file:"):
+        return curses.color_pair(P_CYAN) | curses.A_BOLD | curses.A_UNDERLINE
     if style == "link":
         return curses.color_pair(P_ACCENT) | curses.A_UNDERLINE
     if style == "strike":

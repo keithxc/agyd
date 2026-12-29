@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import curses
+import re
+import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +13,7 @@ from .client import AgydAPIError
 from .clipboard import copy_to_clipboard
 from .config import save_config
 from .i18n import LANG_OPTIONS, get_lang, set_lang, tr
+from .markdown import extract_local_file_path
 from .theme import THEMES, apply_theme
 from .tui_popups import (
     run_approval_modal,
@@ -358,12 +362,14 @@ def action_view_menu(
     anchor: tuple[int, int, bool] | None = None,
 ) -> None:
     """Anchored top-bar dropdown for display toggles (Thoughts, TODO card, Sidebar, Archived, Select Mode)."""
+    gfx_badge = app.gfx_caps.badge if getattr(app, "gfx_caps", None) else "Quad"
     opts: list[tuple[str, str]] = [
         ("thoughts", tr("act.view.thoughts", m="✓" if app.show_thoughts else "○")),
         ("todo", tr("act.view.todo", m="✓" if app.show_todo_expanded else "○")),
         ("sidebar", tr("act.view.sidebar", m="✓" if app.show_sidebar else "○")),
         ("archived", tr("act.view.archived", m="✓" if app.include_archived else "○")),
         ("select_mode", tr("act.view.select", m="✓" if app.select_mode else "○")),
+        ("img_proto", tr("act.view.img_proto", proto=gfx_badge)),
         ("__sep__1", "─────────────────────────"),
         ("refresh", tr("act.view.refresh")),
     ]
@@ -386,6 +392,9 @@ def action_view_menu(
         app._async_fetch_list()
     elif chosen == "select_mode":
         app._toggle_select_mode()
+    elif chosen == "img_proto":
+        if hasattr(app, "cycle_image_protocol"):
+            app.cycle_image_protocol(stdscr)
     elif chosen == "refresh":
         app._async_fetch_list()
         app._set_toast(tr("tui.toast.refreshed"), 2.0)
@@ -453,44 +462,253 @@ def action_question(app: Any, stdscr: curses.window) -> None:
         app.submit_question_answer(q, ans)
 
 
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)\)")
+_MAX_LOCAL_MD_BYTES = 2 * 1024 * 1024
+
+
+def _clean_md_target_path(raw_target: str) -> str:
+    return extract_local_file_path(raw_target)
+
+
+def resolve_local_markdown_path(raw_target: str, base_dirs: list[Path] | None = None) -> Path | None:
+    """Resolve a clicked `file://` or relative `.md` link target to an existing local Markdown file."""
+    cleaned = _clean_md_target_path(raw_target)
+    if not cleaned or not cleaned.lower().endswith((".md", ".markdown")):
+        return None
+    cand = Path(cleaned).expanduser()
+    if cand.is_file():
+        return cand
+    for bd in base_dirs or []:
+        try:
+            joined = (bd / cleaned).resolve()
+            if joined.is_file():
+                return joined
+        except OSError:
+            continue
+    return None
+
+
+def _collect_message_md_links(app: Any) -> list[dict[str, str]]:
+    """Collect distinct local `.md` links referenced in chat messages for `[Docs▾]` convenience."""
+    existing_paths = {str(a.get("path") or "").strip() for a in (getattr(app, "artifacts", None) or [])}
+    base_dirs = app._image_base_dirs() if hasattr(app, "_image_base_dirs") else []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set(existing_paths)
+    for m in getattr(app, "messages", None) or []:
+        txt = str(m.get("text") or "")
+        if ".md" not in txt.lower():
+            continue
+        for lbl, url in _MD_LINK_RE.findall(txt):
+            cleaned = _clean_md_target_path(url)
+            if not cleaned or not cleaned.lower().endswith((".md", ".markdown")):
+                continue
+            local = resolve_local_markdown_path(url, base_dirs)
+            key = str(local) if local is not None else cleaned
+            if key in seen:
+                continue
+            if local is None and getattr(app, "_is_loopback_hub", lambda: False)():
+                continue
+            seen.add(key)
+            out.append({"path": key, "filename": Path(key).name or lbl.strip() or "doc.md"})
+    return out
+
+
+def _open_markdown_viewer(
+    app: Any,
+    stdscr: curses.window,
+    *,
+    filename: str,
+    content: str,
+    request_feedback: bool = False,
+    art: dict[str, Any] | None = None,
+    doc_dir: Path | None = None,
+    depth: int = 0,
+) -> None:
+    img_fn = getattr(app, "render_inline_image", None)
+    seen_img_ver = [int(getattr(app, "_img_version", 0))]
+
+    def _poll_img_ready() -> bool:
+        cur_v = int(getattr(app, "_img_version", 0))
+        if cur_v != seen_img_ver[0]:
+            seen_img_ver[0] = cur_v
+            return True
+        if getattr(app, "_gfx_awaiting_settle", False) and time.monotonic() >= float(getattr(app, "_gfx_scroll_until", 0.0)):
+            return True
+        return False
+
+    def _before_art_render() -> None:
+        app._frame_img_seq = 0
+
+    def _clear_art_gfx() -> None:
+        if hasattr(app, "_reset_page_graphics"):
+            app._reset_page_graphics(clearok=True)
+        elif hasattr(app, "_clear_native_graphics"):
+            app._clear_native_graphics(free_data=False)
+            app._last_gfx_slots = ()
+            app._gfx_dirty = True
+
+    def _on_nested_md(raw_u: str) -> None:
+        if depth < 6:
+            action_open_markdown(app, stdscr, raw_u, base_dir=doc_dir, _depth=depth + 1)
+
+    extra_dirs: list[Path] | None = getattr(app, "_extra_image_dirs", None)
+    pushed_dir = False
+    if doc_dir is not None and extra_dirs is not None and doc_dir.is_dir():
+        extra_dirs.append(doc_dir)
+        pushed_dir = True
+    try:
+        act = run_artifact_modal(
+            stdscr,
+            filename,
+            content,
+            request_feedback=request_feedback,
+            image_renderer=(lambda u, a, w: img_fn(u, a, w, allow_native=True, max_cols=min(w - 4, 92), max_rows=24))
+            if img_fn
+            else None,
+            on_before_render=_before_art_render,
+            native_sync=getattr(app, "_sync_native_graphics", None),
+            native_clear=_clear_art_gfx,
+            on_scroll=getattr(app, "_on_chat_scrolled", None),
+            on_image_click=(lambda raw_u: app.open_image_lightbox(stdscr, raw_u)) if hasattr(app, "open_image_lightbox") else None,
+            on_md_click=_on_nested_md if depth < 6 else None,
+            poll_ready=_poll_img_ready,
+        )
+    finally:
+        if pushed_dir and extra_dirs:
+            extra_dirs.pop()
+    app._gfx_dirty = True
+    if art is not None and request_feedback:
+        fname = str(art.get("filename") or filename or tr("repl.plan_default"))
+        if act == "proceed":
+            app.dismiss_pending_feedback(art)
+            app._async_send(tr("repl.proceed_msg", fname=fname), immediate=app.is_running)
+        elif act == "changes":
+            app.input_buf.set_text(tr("act.art_changes_prefix", fname=fname))
+            app.focus = "input"
+
+
+def action_open_markdown(
+    app: Any,
+    stdscr: curses.window,
+    raw_target: str,
+    *,
+    base_dir: Path | None = None,
+    _depth: int = 0,
+) -> None:
+    """Open any clicked `.md` link (chat `file://` link, workspace relative `.md`, or artifact card)."""
+    cleaned = _clean_md_target_path(raw_target)
+    if not cleaned:
+        return
+
+    # 1) Match against conversation artifacts first so Proceed/Changes feedback buttons stay wired
+    arts = list(getattr(app, "artifacts", None) or [])
+    matched_art = next(
+        (
+            a
+            for a in arts
+            if str(a.get("path") or "").strip() == cleaned
+            or (cleaned and Path(cleaned).name and str(a.get("filename") or "") == Path(cleaned).name)
+        ),
+        None,
+    )
+    if matched_art is not None:
+        art_path = str(matched_art.get("path") or cleaned)
+        try:
+            doc = app.client.get_artifact(app.active_id, art_path)
+            _open_markdown_viewer(
+                app,
+                stdscr,
+                filename=str(doc.get("filename") or matched_art.get("filename") or Path(art_path).name or "artifact.md"),
+                content=str(doc.get("content") or ""),
+                request_feedback=bool(matched_art.get("request_feedback")),
+                art=matched_art,
+                doc_dir=Path(art_path).expanduser().parent if art_path else None,
+                depth=_depth,
+            )
+            return
+        except AgydAPIError:
+            pass
+
+    # 2) Direct local file read (works for any workspace/docs `.md` file on the loopback host)
+    base_dirs: list[Path] = []
+    if base_dir is not None and base_dir.is_dir():
+        base_dirs.append(base_dir)
+    if hasattr(app, "_image_base_dirs"):
+        base_dirs.extend(app._image_base_dirs())
+    local = resolve_local_markdown_path(raw_target, base_dirs)
+    if local is not None:
+        try:
+            raw_bytes = local.read_bytes()
+            if len(raw_bytes) > _MAX_LOCAL_MD_BYTES:
+                content = raw_bytes[:_MAX_LOCAL_MD_BYTES].decode("utf-8", errors="replace") + "\n\n… (truncated)"
+            else:
+                content = raw_bytes.decode("utf-8", errors="replace")
+            _open_markdown_viewer(
+                app,
+                stdscr,
+                filename=local.name,
+                content=content,
+                request_feedback=False,
+                doc_dir=local.parent,
+                depth=_depth,
+            )
+            return
+        except OSError as exc:
+            app._set_toast(tr("act.md_not_found", target=f"{local.name} ({exc})"), 4.0)
+            return
+
+    # 3) Remote Hub fallback: ask Hub's artifact endpoint for the path
+    if getattr(app, "active_id", ""):
+        try:
+            doc = app.client.get_artifact(app.active_id, cleaned)
+            _open_markdown_viewer(
+                app,
+                stdscr,
+                filename=str(doc.get("filename") or Path(cleaned).name or "doc.md"),
+                content=str(doc.get("content") or ""),
+                request_feedback=False,
+                doc_dir=Path(cleaned).expanduser().parent if cleaned else None,
+                depth=_depth,
+            )
+            return
+        except AgydAPIError:
+            pass
+
+    app._set_toast(tr("act.md_not_found", target=Path(cleaned).name or cleaned), 3.5)
+
+
 def action_artifacts(
     app: Any,
     stdscr: curses.window,
     *,
     anchor: tuple[int, int, bool] | None = None,
 ) -> None:
-    if not app.artifacts:
+    linked_mds = _collect_message_md_links(app)
+    if not app.artifacts and not linked_mds:
         app._set_toast(tr("act.no_artifacts"))
         return
-    art = app.pending_feedback_artifact or app.artifacts[-1]
-    if len(app.artifacts) > 1 or (anchor is not None and len(app.artifacts) >= 1):
-        opts = [
+    if app.artifacts:
+        default_path = str((app.pending_feedback_artifact or app.artifacts[-1]).get("path") or "")
+    else:
+        default_path = str(linked_mds[-1].get("path") or "")
+
+    total_docs = len(app.artifacts) + len(linked_mds)
+    picked_path = default_path
+    if total_docs > 1 or (anchor is not None and total_docs >= 1):
+        opts: list[tuple[str, str]] = [
             (str(a["path"]), f"📄 {a.get('filename', '')}" + (tr("act.art_pending_tag") if a.get("request_feedback") else ""))
             for a in app.artifacts
         ]
-        picked = _pick_from_menu(stdscr, tr("act.art_title"), opts, selected_id=str(art.get("path") or ""), anchor=anchor)
+        if app.artifacts and linked_mds:
+            opts.append(("__sep__md", "─────────────────────────"))
+        for md in linked_mds:
+            opts.append((str(md["path"]), f"📝 {md['filename']}"))
+        picked = _pick_from_menu(stdscr, tr("act.art_title"), opts, selected_id=default_path, anchor=anchor)
         if not picked:
             return
-        art = next((a for a in app.artifacts if a.get("path") == picked), art)
-    try:
-        doc = app.client.get_artifact(app.active_id, str(art["path"]))
-    except AgydAPIError as exc:
-        app._set_toast(str(exc))
-        return
-    act = run_artifact_modal(
-        stdscr,
-        str(doc.get("filename") or art.get("filename") or "artifact.md"),
-        str(doc.get("content") or ""),
-        request_feedback=bool(art.get("request_feedback")),
-        image_renderer=getattr(app, "render_inline_image", None),
-    )
-    fname = str(art.get("filename") or tr("repl.plan_default"))
-    if act == "proceed":
-        app.dismiss_pending_feedback(art)
-        app._async_send(tr("repl.proceed_msg", fname=fname), immediate=app.is_running)
-    elif act == "changes":
-        app.input_buf.set_text(tr("act.art_changes_prefix", fname=fname))
-        app.focus = "input"
+        picked_path = picked
+
+    action_open_markdown(app, stdscr, picked_path)
 
 
 def action_diff(
