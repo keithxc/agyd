@@ -12,6 +12,7 @@ from typing import Any
 from .client import AgydAPIError
 from .clipboard import copy_to_clipboard
 from .config import save_config
+from .diaglog import clear_log, read_recent_log, resolve_log_path
 from .i18n import LANG_OPTIONS, get_lang, set_lang, tr
 from .markdown import extract_local_file_path
 from .theme import THEMES, apply_theme
@@ -21,6 +22,7 @@ from .tui_popups import (
     run_diff_modal,
     run_dropdown_popover,
     run_folder_project_modal,
+    run_log_modal,
     run_picker_modal,
     run_prompt_modal,
     run_question_modal,
@@ -34,7 +36,7 @@ _SLASH_KEYS: tuple[tuple[str, str], ...] = (
     ("/theme", "slash.theme"), ("/lang", "slash.lang"), ("/turbo", "slash.turbo"),
     ("/approval-mode", "slash.approval_mode"), ("/approve", "slash.approve"), ("/ask", "slash.ask"),
     ("/thought", "slash.thought"), ("/copy", "slash.copy"), ("/select", "slash.select"),
-    ("/todo", "slash.todo"), ("/more", "slash.more"), ("/find", "slash.find"),
+    ("/todo", "slash.todo"), ("/more", "slash.more"), ("/log", "slash.log"), ("/find", "slash.find"),
     ("/archived", "slash.archived"), ("/rename", "slash.rename"), ("/pin", "slash.pin"),
     ("/archive", "slash.archive"), ("/delete", "slash.delete"), ("/q", "slash.quit"),
 )
@@ -166,6 +168,8 @@ def execute_command_or_send(app: Any, stdscr: curses.window, text: str, *, force
         app._toggle_select_mode()
     elif low == "/more":
         app._async_load_older()
+    elif low in ("/log", "/logs"):
+        action_view_log(app, stdscr)
     elif low == "/find":
         action_filter_sidebar(app, stdscr)
     elif low == "/archived":
@@ -412,6 +416,7 @@ def action_quick_menu(
         ("/rename", tr("act.menu.rename")),
         ("/pin", tr("act.menu.unpin") if app.detail.get("pinned") else tr("act.menu.pin")),
         ("/more", tr("act.menu.more")),
+        ("/log", tr("act.menu.log")),
         ("/archive", tr("act.menu.unarchive") if app.detail.get("archived") else tr("act.menu.archive")),
         ("/delete", tr("act.menu.delete")),
         ("/lang", tr("act.menu.lang", lang=get_lang())),
@@ -709,6 +714,18 @@ def action_artifacts(
         picked_path = picked
 
     action_open_markdown(app, stdscr, picked_path)
+
+
+def action_view_log(app: Any, stdscr: curses.window) -> None:
+    """Open scrollable diagnostic log viewer showing recent API/send/SSE errors."""
+    log_path = str(resolve_log_path())
+    run_log_modal(
+        stdscr,
+        log_path,
+        lambda: read_recent_log(max_lines=300),
+        on_copy=lambda txt: action_copy_text(app, tr("act.log_copied"), txt),
+        on_clear=lambda: (clear_log(), app._set_toast(tr("act.log_cleared"), 2.0)),
+    )
 
 
 def action_diff(

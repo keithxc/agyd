@@ -630,8 +630,11 @@ def render_tui(stdscr: curses.window, app: Any) -> None:
 
     elif has_hint_strip:
         if has_ask:
-            txt = tr("ui.hint.ask")
-            btn = tr("ui.hint.ask_btn")
+            is_live_ask = bool((app.active_question or {}).get("interactive")) and not bool(
+                (app.active_question or {}).get("desktop_blocking")
+            )
+            txt = tr("ui.hint.ask") if is_live_ask else tr("ui.hint.ask_desktop")
+            btn = tr("ui.hint.ask_btn") if is_live_ask else tr("ui.hint.ask_view_btn")
             _safe_addstr(stdscr, dock_y, 0, txt, curses.color_pair(P_AMBER) | curses.A_BOLD)
             bx = display_width(txt)
             _safe_addstr(stdscr, dock_y, bx, btn, curses.color_pair(P_BTN_WARN) | curses.A_BOLD)

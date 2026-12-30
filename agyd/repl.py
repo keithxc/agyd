@@ -147,6 +147,9 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
                 if not q or not q.get("questions"):
                     print(tr("repl.no_ask"))
                     continue
+                if not q.get("interactive") or q.get("desktop_blocking"):
+                    print(tr("tui.toast.q_desktop_only"))
+                    continue
                 sels: dict[int, list[str]] = {}
                 cust: dict[int, str] = {}
                 for qi, item in enumerate(q["questions"]):
@@ -165,13 +168,19 @@ def run_inline_repl(client: AgydClient, conv_id: str, *, model: str = "") -> int
                     sels[qi] = picked
                 formatted = format_question_answers(q["questions"], sels, cust)
                 if formatted:
-                    client.send_message(conv_id, formatted, model=model)
-                    with state_lock:
-                        q_step = int(q.get("step_index") or 0)
-                        if q_step > 0:
-                            state["answered_q_steps"].add(q_step)
-                        state["active_question"] = None
-                    print(tr("repl.ask_sent"))
+                    try:
+                        res = client.answer_question(conv_id, answer=formatted, model=model)
+                        if res.get("desktop_question_blocking") or res.get("resolved_question") is False:
+                            print(tr("tui.toast.q_desktop_blocking"))
+                        else:
+                            with state_lock:
+                                q_step = int(q.get("step_index") or 0)
+                                if q_step > 0:
+                                    state["answered_q_steps"].add(q_step)
+                                state["active_question"] = None
+                            print(tr("repl.ask_sent"))
+                    except AgydAPIError as exc:
+                        print(tr("repl.send_err", exc=exc))
                 continue
             if line == "/proceed":
                 with state_lock:

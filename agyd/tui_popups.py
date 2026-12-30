@@ -90,16 +90,25 @@ def _decode_extended_key(cp: int, mod_raw: int, *, shifted_cp: int | None = None
     return ("NONE", None)
 
 
+_CURSES_WIN_TYPE = getattr(curses, "window", None)
 _PENDING_EVENTS: dict[int, list[tuple[str, Any]]] = {}
 _PENDING_RAW: dict[int, list[Any]] = {}
 
 
+def _stream_key(win: Any) -> int:
+    """Share one pushback queue across all real curses windows (single TTY stdin); keep test doubles isolated."""
+    if _CURSES_WIN_TYPE is not None and isinstance(win, _CURSES_WIN_TYPE):
+        return 0
+    return id(win)
+
+
 def _raw_get_wch(win: curses.window) -> Any:
-    rq = _PENDING_RAW.get(id(win))
+    sk = _stream_key(win)
+    rq = _PENDING_RAW.get(sk)
     if rq:
         ch = rq.pop(0)
         if not rq:
-            _PENDING_RAW.pop(id(win), None)
+            _PENDING_RAW.pop(sk, None)
         return ch
     return win.get_wch()
 
@@ -107,8 +116,15 @@ def _raw_get_wch(win: curses.window) -> Any:
 def _raw_push_front(win: curses.window, items: list[Any]) -> None:
     if not items:
         return
-    rq = _PENDING_RAW.setdefault(id(win), [])
+    rq = _PENDING_RAW.setdefault(_stream_key(win), [])
     rq[:0] = items
+
+
+def _event_push_front(win: curses.window, items: list[tuple[str, Any]]) -> None:
+    if not items:
+        return
+    pq = _PENDING_EVENTS.setdefault(_stream_key(win), [])
+    pq[:0] = items
 
 
 def coalesce_wheel_events(
@@ -132,7 +148,7 @@ def coalesce_wheel_events(
             if ev == "MOUSE" and isinstance(val, tuple) and len(val) == 3 and val[2] == mkind:
                 count += 1
             else:
-                _PENDING_EVENTS.setdefault(id(win), []).append((ev, val))
+                _PENDING_EVENTS.setdefault(_stream_key(win), []).append((ev, val))
                 break
     finally:
         try:
@@ -283,7 +299,7 @@ def _drain_unbracketed_burst(win: curses.window, first_key: str, *, default_time
         if not is_paste:
             # Short printable burst (e.g. CJK IME phrase or rapid 'jj' in sidebar): preserve as normal KEYs
             if len(buf) > 1:
-                _raw_push_front(win, list(buf[1:]))
+                _event_push_front(win, [("KEY", c) for c in buf[1:]])
             return ("KEY", buf[0])
 
         # Confirmed unbracketed paste! Keep draining across brief SSH packet gaps (50ms quiet settles it)
@@ -328,11 +344,12 @@ def read_term_event(win: curses.window, *, default_timeout: int = -1) -> tuple[s
       - ("ALT_ENTER" | "SHIFT_ENTER" | "CTRL_ENTER" | "ALT_UP" | "ALT_DOWN" | "ESC", None)
       - ("KEY", key)
     """
-    pq = _PENDING_EVENTS.get(id(win))
+    sk = _stream_key(win)
+    pq = _PENDING_EVENTS.get(sk)
     if pq:
         item = pq.pop(0)
         if not pq:
-            _PENDING_EVENTS.pop(id(win), None)
+            _PENDING_EVENTS.pop(sk, None)
         return item
     try:
         key = _raw_get_wch(win)
@@ -550,9 +567,18 @@ def run_prompt_modal(stdscr: curses.window, title: str, subtitle: str, initial: 
     """Single-line UTF-8/CJK text prompt modal with keyboard + clickable OK / Cancel buttons."""
     buf = list(initial)
     cursor = len(buf)
+    win: curses.window | None = None
+    my = mx = mh = mw = 0
+    last_dims: tuple[int, int] = (-1, -1)
     while True:
-        win, my, mx = _make_modal(stdscr, 0.34, 0.74, title, tr("pop.prompt_footer"), min_h=11)
-        mh, mw = win.getmaxyx()
+        cur_dims = stdscr.getmaxyx()
+        if win is None or cur_dims != last_dims:
+            win, my, mx = _make_modal(stdscr, 0.34, 0.74, title, tr("pop.prompt_footer"), min_h=11)
+            mh, mw = win.getmaxyx()
+            last_dims = cur_dims
+        else:
+            win.erase()
+            draw_rounded_box(win, title, tr("pop.prompt_footer"), border_pair=P_BORDER_FOCUS)
         _safe_addstr(win, 2, 2, subtitle, curses.color_pair(P_MUTED))
         field_w = max(12, mw - 6)
         text = "".join(buf)
@@ -1111,12 +1137,11 @@ HANDOFF_TO_DESKTOP_SENTINEL = "__AGYD_HANDOFF_DESKTOP__"
 
 
 def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | None:
-    """Interactive ask_question single/multi-select + custom Other input modal with mouse support."""
+    """Interactive ask_question single/multi-select modal (read-only when Desktop owns the blocking popup)."""
     questions = payload.get("questions") or []
     if not questions:
         return None
-    interactive = bool(payload.get("interactive"))
-    desktop_blocking = bool(payload.get("desktop_blocking"))
+    interactive = bool(payload.get("interactive")) and not bool(payload.get("desktop_blocking"))
     q_idx = 0
     opt_idx = 0
     selections: dict[int, list[str]] = {}
@@ -1127,27 +1152,30 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
         q = questions[q_idx]
         opts: list[str] = list(q.get("options") or [])
         multi = bool(q.get("is_multi_select"))
-        total_rows = len(opts) + 1
-        opt_idx = min(opt_idx, total_rows - 1)
+        total_rows = len(opts) + (1 if interactive else 0)
+        if total_rows > 0:
+            opt_idx = min(opt_idx, total_rows - 1)
 
         answered_count = sum(
             1 for i in range(len(questions))
             if selections.get(i) or (custom_inputs.get(i) or "").strip()
         )
         title = tr("pop.ask.title", cur=q_idx + 1, total=len(questions), mode=tr("pop.ask.multi") if multi else tr("pop.ask.single"))
-        if len(questions) > 1:
+        if interactive and len(questions) > 1:
             title += f" [{answered_count}/{len(questions)}]"
-        footer = tr("pop.ask.footer_live") if interactive else tr("pop.ask.footer")
-        win, my, mx = _make_modal(stdscr, 0.76, 0.82, title, footer, border_pair=P_CYAN if not desktop_blocking else P_AMBER)
+        footer = tr("pop.ask.footer_live") if interactive else tr("pop.ask.footer_readonly")
+        win, my, mx = _make_modal(stdscr, 0.76, 0.82, title, footer, border_pair=P_CYAN if interactive else P_AMBER)
         mh, mw = win.getmaxyx()
 
         row = 2
         if interactive:
             _safe_addstr(win, row, 2, truncate_width(tr("pop.ask.live_hint"), mw - 5), curses.color_pair(P_GREEN))
             row += 1
-        elif desktop_blocking:
-            _safe_addstr(win, row, 2, truncate_width(tr("pop.ask.desktop_hint"), mw - 5), curses.color_pair(P_AMBER) | curses.A_BOLD)
-            row += 1
+        else:
+            for wl in wrap_cjk(tr("pop.ask.desktop_hint"), mw - 5):
+                if row < mh - 5:
+                    _safe_addstr(win, row, 2, wl, curses.color_pair(P_AMBER) | curses.A_BOLD)
+                    row += 1
         for wl in wrap_cjk(str(q.get("question") or ""), mw - 5):
             if row < mh - 5:
                 _safe_addstr(win, row, 2, wl, curses.A_BOLD)
@@ -1159,25 +1187,31 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
         for i, opt in enumerate(opts):
             if row >= mh - 3:
                 break
-            is_sel = opt in picked_list
-            box = "[✓]" if (multi and is_sel) else ("[ ]" if multi else ("(●)" if is_sel else "( )"))
-            label = f" {box} {i + 1}. {opt}"
-            attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if i == opt_idx else (
-                curses.color_pair(P_CYAN) if is_sel else curses.color_pair(P_NORMAL)
-            )
+            is_sel = interactive and (opt in picked_list)
+            if interactive:
+                box = "[✓]" if (multi and is_sel) else ("[ ]" if multi else ("(●)" if is_sel else "( )"))
+                label = f" {box} {i + 1}. {opt}"
+                attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if i == opt_idx else (
+                    curses.color_pair(P_CYAN) if is_sel else curses.color_pair(P_NORMAL)
+                )
+            else:
+                label = f"  ({i + 1}) {opt}"
+                attr = curses.color_pair(P_NORMAL)
             _safe_addstr(win, row, 2, label + " " * max(0, mw - 5 - display_width(label)), attr)
             row += 1
 
         custom_val = custom_inputs.get(q_idx, "")
-        other_lbl = tr("pop.ask.other", val=custom_val or tr("pop.ask.other_hint"))
-        other_attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if opt_idx == len(opts) else curses.color_pair(P_MUTED)
-        if row < mh - 4:
+        if interactive and row < mh - 4:
+            other_lbl = tr("pop.ask.other", val=custom_val or tr("pop.ask.other_hint"))
+            other_attr = (curses.color_pair(P_SEL_ROW) | curses.A_BOLD) if opt_idx == len(opts) else curses.color_pair(P_MUTED)
             _safe_addstr(win, row, 2, other_lbl + " " * max(0, mw - 5 - display_width(other_lbl)), other_attr)
 
         q_btn_y = mh - 3
         q_btns: list[tuple[int, int, str]] = []
         qbx = 2
-        q_btn_defs = [("submit", tr("pop.ask.submit"), P_BTN_ALLOW)]
+        q_btn_defs: list[tuple[str, str, int]] = []
+        if interactive:
+            q_btn_defs.append(("submit", tr("pop.ask.submit"), P_BTN_ALLOW))
         if q_idx > 0:
             q_btn_defs.append(("prev", tr("pop.ask.prev"), P_BTN_ALWAYS))
         if q_idx + 1 < len(questions):
@@ -1222,7 +1256,7 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
                             elif qbid == "cancel":
                                 return None
                     continue
-                if opt_start_row <= rel_y < opt_start_row + total_rows and 1 <= rel_x < mw - 1:
+                if interactive and opt_start_row <= rel_y < opt_start_row + total_rows and 1 <= rel_x < mw - 1:
                     opt_idx = rel_y - opt_start_row
                     key = "\n"
                 else:
@@ -1234,18 +1268,20 @@ def run_question_modal(stdscr: curses.window, payload: dict[str, Any]) -> str | 
         if key == curses.KEY_RESIZE:
             curses.update_lines_cols()
             continue
-        if key in ("\x1b", 27, "\x03"):
+        if key in ("\x1b", 27, "\x03", "q") and (not interactive or key != "q"):
             return None
-        if key in (curses.KEY_UP, "k"):
+        if key in (curses.KEY_LEFT, "h") and q_idx > 0:
+            q_idx -= 1
+            opt_idx = 0
+        elif key in (curses.KEY_RIGHT, "l") and q_idx + 1 < len(questions):
+            q_idx += 1
+            opt_idx = 0
+        elif not interactive:
+            continue
+        elif key in (curses.KEY_UP, "k"):
             opt_idx = (opt_idx - 1) % total_rows
         elif key in (curses.KEY_DOWN, "j"):
             opt_idx = (opt_idx + 1) % total_rows
-        elif key == curses.KEY_LEFT and q_idx > 0:
-            q_idx -= 1
-            opt_idx = 0
-        elif key == curses.KEY_RIGHT and q_idx + 1 < len(questions):
-            q_idx += 1
-            opt_idx = 0
         elif isinstance(key, str) and key.isdigit() and 1 <= int(key) <= len(opts):
             chosen = opts[int(key) - 1]
             if multi:
@@ -1661,3 +1697,107 @@ def run_diff_modal(stdscr: curses.window, diff_data: dict[str, Any]) -> None:
             scroll = max(0, scroll - vis_h)
         elif key == curses.KEY_NPAGE:
             scroll = min(max_scroll, scroll + vis_h)
+
+
+def run_log_modal(
+    stdscr: curses.window,
+    log_path: str,
+    read_fn: Callable[[], str],
+    *,
+    on_copy: Callable[[str], None] | None = None,
+    on_clear: Callable[[], None] | None = None,
+) -> None:
+    """Scrollable diagnostic log viewer anchored at the latest entries with copy/refresh/clear."""
+    curses.curs_set(0)
+    raw_text = read_fn()
+    scroll = -1  # -1 means pin to bottom (latest entries) on initial open or refresh
+    while True:
+        win, my, mx = _make_modal(
+            stdscr,
+            0.88,
+            0.92,
+            tr("pop.log.title", path=log_path),
+            tr("pop.log.footer"),
+            border_pair=P_AMBER,
+        )
+        mh, mw = win.getmaxyx()
+        vis_h = max(4, mh - 4)
+        inner_w = max(20, mw - 4)
+        rows: list[tuple[str, str]] = []
+        if not raw_text.strip():
+            rows.append(("muted", tr("pop.log.empty", path=log_path)))
+        else:
+            for ln in raw_text.splitlines():
+                kind = "normal"
+                if " [ERROR] " in ln or ln.startswith("    ! "):
+                    kind = "error"
+                elif " [WARN] " in ln:
+                    kind = "warn"
+                elif ln.startswith("    | "):
+                    kind = "muted"
+                elif " [INFO] " in ln:
+                    kind = "info"
+                for wl in wrap_cjk(ln, inner_w):
+                    rows.append((kind, wl))
+        max_scroll = max(0, len(rows) - vis_h)
+        if scroll < 0:
+            scroll = max_scroll
+        else:
+            scroll = max(0, min(scroll, max_scroll))
+        for i in range(vis_h):
+            if scroll + i >= len(rows):
+                break
+            kind, txt = rows[scroll + i]
+            attr = curses.color_pair(P_NORMAL)
+            if kind == "error":
+                attr = curses.color_pair(P_RED) | curses.A_BOLD
+            elif kind == "warn":
+                attr = curses.color_pair(P_AMBER) | curses.A_BOLD
+            elif kind == "info":
+                attr = curses.color_pair(P_CYAN)
+            elif kind == "muted":
+                attr = curses.color_pair(P_MUTED)
+            _safe_addstr(win, 2 + i, 2, txt, attr)
+        win.refresh()
+        ev, val = read_term_event(win)
+        if ev == "NONE":
+            continue
+        if ev == "ESC":
+            return
+        if ev == "MOUSE":
+            cx, cy, mkind = val
+            if mkind == "wheel_up":
+                scroll = max(0, scroll - 3)
+            elif mkind == "wheel_down":
+                scroll = min(max_scroll, scroll + 3)
+            elif mkind == "left":
+                if _is_close_click(cy - my, cx - mx, mh, mw):
+                    return
+            continue
+        key = val if ev == "KEY" else None
+        if key == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+            continue
+        if key in ("\x1b", 27, "q", "\x03"):
+            return
+        if key in ("r", "R"):
+            raw_text = read_fn()
+            scroll = -1
+        elif key in ("c", "C") and on_copy is not None:
+            on_copy(raw_text)
+        elif key in ("x", "X") and on_clear is not None:
+            on_clear()
+            raw_text = read_fn()
+            scroll = 0
+        elif key in (curses.KEY_UP, "k"):
+            scroll = max(0, scroll - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            scroll = min(max_scroll, scroll + 1)
+        elif key == curses.KEY_PPAGE:
+            scroll = max(0, scroll - vis_h)
+        elif key == curses.KEY_NPAGE:
+            scroll = min(max_scroll, scroll + vis_h)
+        elif key in (curses.KEY_HOME, "g"):
+            scroll = 0
+        elif key in (curses.KEY_END, "G"):
+            scroll = max_scroll

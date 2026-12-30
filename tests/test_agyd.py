@@ -9,6 +9,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from agyd.cli import main as cli_main
 from agyd.client import AgydClient
 from agyd.config import AgydConfig, load_config, save_config
@@ -19,6 +21,12 @@ from agyd.formatters import (
     truncate_width,
     wrap_cjk,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_diag_log(tmp_path: Path, monkeypatch: Any) -> None:
+    """Keep pytest diagnostic log entries out of the user's real ~/.local/state/agyd/agyd.log."""
+    monkeypatch.setenv("AGYD_LOG_FILE", str(tmp_path / "pytest-agyd.log"))
 
 
 def test_config_persistence_and_precedence(tmp_path: Path, monkeypatch: Any) -> None:
@@ -807,6 +815,12 @@ def test_active_question_dismisses_on_submit_and_ignores_stale_replays(tmp_path:
 
     monkeypatch.setattr(
         client,
+        "answer_question",
+        lambda cid, *, answer="", handoff_to_desktop=False, model="": sent_payloads.append((cid, answer))
+        or {"ok": True, "resolved_question": True},
+    )
+    monkeypatch.setattr(
+        client,
         "send_message",
         lambda cid, text, model="": sent_payloads.append((cid, text)) or {"ok": True},
     )
@@ -816,6 +830,7 @@ def test_active_question_dismisses_on_submit_and_ignores_stale_replays(tmp_path:
     q119 = {
         "step_index": 119,
         "answered": False,
+        "interactive": True,
         "questions": [{"question": "Choose a mode?", "options": ["Fast", "Safe"], "is_multi_select": False}],
     }
     app.active_id = "conv-q"
@@ -1020,6 +1035,35 @@ def test_agyd_submit_question_answer_uses_answer_question_and_handles_blocking()
     app._drain_events()
     assert any(c[0] == "answer_question" and c[1]["answer"] == "blocked-case" for c in calls)
     assert "桌面" in app.toast or "Desktop" in app.toast
+    # Blocking response must ROLL BACK the optimistic dismissal so we never show fake "✓ Answer submitted"
+    assert app.active_question is not None
+    assert app.active_question["desktop_blocking"] is True
+    assert app.active_question["interactive"] is False
+
+    # Non-interactive question must refuse submission instead of faking a submit
+    calls.clear()
+    app.submit_question_answer(app.active_question, "should-not-send")
+    assert calls == []
+    assert app.active_question is not None
+
+
+def test_answer_question_404_does_not_silently_fallback_to_send(tmp_path: Path, monkeypatch: Any) -> None:
+    import pytest as _pytest
+    from agyd.client import AgydAPIError
+
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    send_called: list[str] = []
+    monkeypatch.setattr(client, "send_message", lambda cid, prompt, **kw: send_called.append(prompt) or {"ok": True})
+
+    def fake_req(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        raise AgydAPIError("HTTP 404: Not Found", status_code=404)
+
+    monkeypatch.setattr(client, "_request_json", fake_req)
+    with _pytest.raises(AgydAPIError) as exc_info:
+        client.answer_question("conv-404", answer="1. Choice -> A")
+    assert exc_info.value.status_code == 404
+    assert send_called == []
+
 
 
 def test_format_relative_age_desktop_style() -> None:
@@ -1605,6 +1649,125 @@ def test_local_transcript_history_backfill_and_pagination_to_step_zero(tmp_path:
     app._drain_events()
     assert app.min_step == 0 and app.has_more is False
     assert app.messages[0]["step_index"] == 0
+
+
+def test_diagnostic_log_captures_send_errors_and_restores_draft(tmp_path: Path, monkeypatch) -> None:
+    from agyd.client import AgydClient
+    from agyd.config import AgydConfig
+    from agyd.diaglog import clear_log, log_event, read_recent_log, resolve_log_path
+    from agyd.tui import AgydTUI
+
+    log_file = tmp_path / "agyd.log"
+    monkeypatch.setenv("AGYD_LOG_FILE", str(log_file))
+    assert resolve_log_path() == log_file
+
+    log_event("ERROR", "send", "HTTP 502: bridge unreachable", detail="body=upstream timeout")
+    txt = read_recent_log(max_lines=50)
+    assert "[ERROR] [send] HTTP 502: bridge unreachable" in txt
+    assert "body=upstream timeout" in txt
+
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    app.active_id = "conv-err"
+    app.events.put(("sent_err", ("HTTP 500: boom", "unsent multi-line\ndraft text", None, None)))
+    app._drain_events()
+    assert app.input_buf.text == "unsent multi-line\ndraft text"
+    assert "/log" in app.toast
+
+    clear_log()
+    assert read_recent_log() == ""
+
+
+def test_oversized_prompt_422_saves_scratch_and_retries(tmp_path: Path, monkeypatch: Any) -> None:
+    import time
+    from agyd.client import AgydAPIError, AgydClient, _parse_http_error_detail
+    from agyd.config import AgydConfig
+    from agyd.tui import AgydTUI
+
+    # 1) Pydantic 422 string_too_long payload parses cleanly without echoing the 12KB input
+    long_text = "\n".join(f"line {i:04d}: audio dma350 test output payload" for i in range(320))
+    assert len(long_text) > 10000
+    raw_422 = json.dumps(
+        {
+            "detail": [
+                {
+                    "type": "string_too_long",
+                    "loc": ["body", "prompt"],
+                    "msg": "String should have at most 4000 characters",
+                    "input": long_text,
+                    "ctx": {"max_length": 4000},
+                }
+            ]
+        }
+    )
+    msg, max_len = _parse_http_error_detail(raw_422, 422)
+    assert max_len == 4000
+    assert "4000" in msg and len(msg) < 200
+
+    # 2) AgydTUI catches HTTP 422 max_length=4000, saves full lossless paste to scratch file, and retries cleanly
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8780", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    app.active_id = "conv-long-paste"
+    attempts: list[str] = []
+
+    def fake_send(_cid: str, prompt: str, **_kw: Any) -> dict[str, Any]:
+        attempts.append(prompt)
+        if len(prompt) > 4000:
+            raise AgydAPIError("HTTP 422: body.prompt: String should have at most 4000 characters", status_code=422, max_length=4000)
+        return {"ok": True}
+
+    monkeypatch.setattr(client, "send_message", fake_send)
+    app._async_send(long_text)
+    deadline = time.monotonic() + 3.0
+    while len(attempts) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.05)
+    app._drain_events()
+
+    assert len(attempts) == 2
+    assert len(attempts[0]) == len(long_text)
+    assert len(attempts[1]) <= 4000
+    assert "read_file" in attempts[1]
+    # Extract saved path from wrapper and verify 100% lossless content on disk
+    saved_line = next(ln for ln in attempts[1].splitlines() if "saved to:" in ln)
+    saved_path = Path(saved_line.split("saved to:", 1)[1].strip())
+    assert saved_path.is_file()
+    assert saved_path.read_text(encoding="utf-8") == long_text
+    assert saved_path.name in app.toast
+
+
+def test_ime_burst_survives_recreated_curses_windows_in_prompt_modal(monkeypatch: Any) -> None:
+    import curses
+    from agyd import tui_popups as tp
+
+    # Simulate recreating a curses window on every redraw (same TTY stream key 0)
+    shared_stream = list("你好世界")
+
+    class FakeRealCursesWin:
+        def get_wch(self) -> Any:
+            if not shared_stream:
+                raise curses.error("empty")
+            return shared_stream.pop(0)
+
+        def nodelay(self, _flag: bool) -> None:
+            pass
+
+        def timeout(self, _ms: int) -> None:
+            pass
+
+    monkeypatch.setattr(tp, "_CURSES_WIN_TYPE", FakeRealCursesWin)
+    tp._PENDING_EVENTS.pop(0, None)
+    tp._PENDING_RAW.pop(0, None)
+    try:
+        # Read each character through a BRAND-NEW window instance (just like curses.newwin on every loop!)
+        out = [tp.read_term_event(FakeRealCursesWin()) for _ in range(4)]  # type: ignore[arg-type]
+        assert out == [("KEY", "你"), ("KEY", "好"), ("KEY", "世"), ("KEY", "界")]
+    finally:
+        tp._PENDING_EVENTS.pop(0, None)
+        tp._PENDING_RAW.pop(0, None)
+
+
+
 
 
 

@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from .client import AgydAPIError, AgydClient
 from .config import save_config
+from .diaglog import log_event, resolve_log_path
 from .i18n import set_lang, tr
 from .input_buf import MultiLineInput
 from .markdown import RichLine, Span
@@ -1259,6 +1260,7 @@ class AgydTUI:
                 data = self.client.list_conversations(limit=100, include_archived=self.include_archived)
                 self.events.put(("list_ok", (req_seq, data, select_id)))
             except Exception as exc:
+                log_event("ERROR", "list", f"list_conversations failed: {exc}", exc=exc)
                 self.events.put(("toast", tr("tui.toast.list_err", exc=exc)))
 
         threading.Thread(target=_job, daemon=True).start()
@@ -1277,6 +1279,7 @@ class AgydTUI:
                 det = self.client.get_detail(conv_id, limit=40, approval_intercept=self.approval_intercept)
                 self.events.put(("detail_ok", (det, restart_sse or changed)))
             except Exception as exc:
+                log_event("ERROR", "open", f"get_detail conv={conv_id[:12]} failed: {exc}", exc=exc)
                 self.events.put(("toast", tr("tui.toast.open_err", exc=exc)))
 
         threading.Thread(target=_job, daemon=True).start()
@@ -1302,6 +1305,7 @@ class AgydTUI:
                 det = self.client.get_detail(cid, limit=40, before_step=before, approval_intercept=self.approval_intercept)
                 self.events.put(("older_ok", (cid, det)))
             except Exception as exc:
+                log_event("ERROR", "history", f"load_older conv={cid[:12]} before={before} failed: {exc}", exc=exc)
                 self.events.put(("older_err", str(exc)))
 
         threading.Thread(target=_job, daemon=True).start()
@@ -1317,14 +1321,15 @@ class AgydTUI:
         first_q = str(qs[0].get("question") or "")[:120] if isinstance(qs[0], dict) else ""
         return (conv_id, step_idx, first_q)
 
-    def _latest_real_step(self) -> int:
-        latest = int(self.max_step or 0)
+    def _latest_assistant_step(self) -> int:
+        latest = 0
         for m in self.messages:
             if m.get("_optimistic"):
                 continue
-            st = int(m.get("step_index") or 0)
-            if st > latest:
-                latest = st
+            if m.get("role") == "assistant":
+                st = int(m.get("step_index") or 0)
+                if st > latest:
+                    latest = st
         return latest
 
     def _is_question_resolved(self, conv_id: str, q: dict[str, Any] | None) -> bool:
@@ -1336,7 +1341,8 @@ class AgydTUI:
         if q_key and q_key in self._answered_questions:
             return True
         q_step = int(q.get("step_index") or 0)
-        if q_step > 0 and self._latest_real_step() > q_step:
+        # Only a later assistant turn (not a queued user message) proves a blocking ask_question finished
+        if q_step > 0 and self._latest_assistant_step() > q_step:
             return True
         return False
 
@@ -1349,17 +1355,52 @@ class AgydTUI:
         """Mark answered or superseded ask_question cards so they stop rendering as pending."""
         if not conv_id:
             return
-        latest = self._latest_real_step()
+        latest_asst = self._latest_assistant_step()
         for idx, m in enumerate(self.messages):
             ask = m.get("ask_questions")
-            if not isinstance(ask, dict) or ask.get("answered"):
+            if not isinstance(ask, dict):
                 continue
             q_step = int(ask.get("step_index") or m.get("step_index") or 0)
             q_key = self._question_key(conv_id, {**ask, "step_index": q_step})
-            superseded = q_step > 0 and latest > q_step
-            if superseded or (q_key and q_key in self._answered_questions):
+            superseded = q_step > 0 and latest_asst > q_step
+            should_be_answered = bool(ask.get("answered")) or superseded or bool(q_key and q_key in self._answered_questions)
+            if should_be_answered and not ask.get("answered"):
                 new_ask = dict(ask)
                 new_ask["answered"] = True
+                new_msg = dict(m)
+                new_msg["ask_questions"] = new_ask
+                self.messages[idx] = new_msg
+
+    def _restore_question_unanswered(
+        self,
+        q_key: tuple[str, int, str] | None,
+        orig_q: dict[str, Any] | None,
+        *,
+        mark_desktop_blocking: bool = False,
+    ) -> None:
+        """Roll back an optimistic question dismissal when Hub rejects/404s or Desktop is already blocking."""
+        if q_key:
+            self._answered_questions.discard(q_key)
+        restored: dict[str, Any] | None = None
+        if isinstance(orig_q, dict) and orig_q.get("questions"):
+            restored = dict(orig_q)
+            restored["answered"] = False
+            if mark_desktop_blocking:
+                restored["interactive"] = False
+                restored["desktop_blocking"] = True
+            self.active_question = restored
+        for idx, m in enumerate(self.messages):
+            ask = m.get("ask_questions")
+            if not isinstance(ask, dict):
+                continue
+            q_step = int(ask.get("step_index") or m.get("step_index") or 0)
+            mk = self._question_key(self.active_id, {**ask, "step_index": q_step})
+            if q_key and mk == q_key:
+                new_ask = dict(ask)
+                new_ask["answered"] = False
+                if mark_desktop_blocking:
+                    new_ask["interactive"] = False
+                    new_ask["desktop_blocking"] = True
                 new_msg = dict(m)
                 new_msg["ask_questions"] = new_ask
                 self.messages[idx] = new_msg
@@ -1395,10 +1436,15 @@ class AgydTUI:
         return key
 
     def submit_question_answer(self, q: dict[str, Any], answer_text: str) -> None:
-        """Dismiss the interactive question UI immediately and dispatch the formatted answer."""
+        """Submit an ask_question answer ONLY when live PreToolUse interception is active."""
         if not answer_text.strip():
             return
         handoff = answer_text == "__AGYD_HANDOFF_DESKTOP__"
+        is_live = bool(q.get("interactive")) and not bool(q.get("desktop_blocking"))
+        if not handoff and not is_live:
+            self._set_toast(tr("tui.toast.q_desktop_only"), 6.0)
+            return
+        orig_q = dict(q)
         q_key = self.mark_question_answered(q)
         if handoff:
             cid = self.active_id
@@ -1407,7 +1453,8 @@ class AgydTUI:
                     self.client.answer_question(cid, handoff_to_desktop=True)
                     self.events.put(("toast", tr("tui.toast.q_handoff")))
                 except Exception as exc:
-                    self.events.put(("sent_err", (str(exc), q_key, None)))
+                    log_event("ERROR", "ask", f"handoff conv={cid[:12]} failed: {exc}", exc=exc)
+                    self.events.put(("sent_err", (str(exc), "", q_key, None, orig_q)))
             threading.Thread(target=_handoff_job, daemon=True).start()
             return
         self._async_send(
@@ -1415,7 +1462,45 @@ class AgydTUI:
             immediate=self.is_running,
             from_question=True,
             dismissed_q=q_key,
+            question_obj=orig_q,
         )
+
+    def _save_oversized_prompt_file(self, conv_id: str, text: str) -> Path | None:
+        """Persist a long pasted prompt into the conversation scratch folder so AGY can read_file it losslessly."""
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        candidates: list[Path] = []
+        if conv_id and "/" not in conv_id and "\\" not in conv_id and ".." not in conv_id:
+            brain_dir = Path.home() / ".gemini" / "antigravity" / "brain" / conv_id
+            if brain_dir.is_dir():
+                candidates.append(brain_dir / "scratch" / f"paste-{ts}.txt")
+        candidates.append(resolve_log_path().parent / "pastes" / f"{conv_id[:12] or 'msg'}-{ts}.txt")
+        for target in candidates:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+                return target
+            except OSError:
+                continue
+        return None
+
+    @staticmethod
+    def _build_oversized_wrapper(text: str, saved_path: Path, max_length: int) -> str:
+        """Build a bounded prompt (<= max_length) referencing the full saved scratch file plus head/tail excerpt."""
+        n_chars = len(text)
+        n_lines = text.count("\n") + 1
+        header = (
+            f"[Long pasted input ({n_chars} chars, {n_lines} lines) exceeded Hub API {max_length}-char limit.\n"
+            f"Full lossless content saved to: {saved_path}\n"
+            f"Please call read_file on that path to inspect the complete text. Excerpt below:]\n\n"
+        )
+        sep = "\n\n... [middle omitted; see full file above] ...\n\n"
+        budget = max(200, max_length - len(header) - len(sep) - 40)
+        head_len = int(budget * 0.65)
+        tail_len = max(80, budget - head_len)
+        wrapped = f"{header}{text[:head_len].rstrip()}{sep}{text[-tail_len:].lstrip()}"
+        if len(wrapped) > max_length:
+            wrapped = wrapped[: max_length - 1]
+        return wrapped
 
     def _async_send(
         self,
@@ -1424,11 +1509,13 @@ class AgydTUI:
         immediate: bool = False,
         from_question: bool = False,
         dismissed_q: tuple[str, int, str] | None = None,
+        question_obj: dict[str, Any] | None = None,
     ) -> None:
         cid = self.active_id
         if not cid or not text.strip():
             return
-        if dismissed_q is None and self.active_question:
+        if dismissed_q is None and self.active_question and self.active_question.get("interactive") and not self.active_question.get("desktop_blocking"):
+            question_obj = dict(self.active_question)
             dismissed_q = self.mark_question_answered()
         dismissed_fb = self.dismiss_pending_feedback() if self.pending_feedback_artifact else None
         opt = {
@@ -1446,17 +1533,51 @@ class AgydTUI:
         self.completed_info = None
         self.unread_done_ids.discard(cid)
         model = self.selected_model
+        can_local_attach = self._is_loopback_hub()
+
+        def _dispatch_once(payload_text: str) -> dict[str, Any]:
+            if from_question:
+                return self.client.answer_question(cid, answer=payload_text, model=model)
+            return self.client.send_message(cid, payload_text, model=model)
 
         def _job() -> None:
+            saved_notice = ""
             try:
-                if from_question:
-                    res = self.client.answer_question(cid, answer=text, model=model)
-                else:
-                    res = self.client.send_message(cid, text, model=model)
+                try:
+                    res = _dispatch_once(text)
+                except AgydAPIError as api_exc:
+                    if (
+                        api_exc.status_code == 422
+                        and api_exc.max_length
+                        and len(text) > api_exc.max_length
+                        and can_local_attach
+                    ):
+                        saved = self._save_oversized_prompt_file(cid, text)
+                        if saved is not None:
+                            wrapped = self._build_oversized_wrapper(text, saved, api_exc.max_length)
+                            log_event(
+                                "WARN",
+                                "send",
+                                f"conv={cid[:12]} prompt {len(text)}>{api_exc.max_length} chars; saved full text to {saved} and retrying",
+                            )
+                            res = _dispatch_once(wrapped)
+                            saved_notice = saved.name
+                        else:
+                            raise
+                    else:
+                        raise
                 blocking = bool(isinstance(res, dict) and res.get("desktop_question_blocking"))
-                self.events.put(("sent_ok", (cid, immediate, from_question, blocking)))
+                resolved_q = bool(res.get("resolved_question", not blocking)) if isinstance(res, dict) else (not blocking)
+                self.events.put(("sent_ok", (cid, immediate, from_question, blocking or (from_question and not resolved_q), saved_notice, dismissed_q, question_obj)))
             except Exception as exc:
-                self.events.put(("sent_err", (str(exc), dismissed_q, dismissed_fb)))
+                log_event(
+                    "ERROR",
+                    "send",
+                    f"conv={cid[:12]} immediate={immediate} from_q={from_question} model={model or '<default>'} failed: {exc}",
+                    detail=f"prompt_len={len(text)}\nprompt_preview={text[:300]}",
+                    exc=exc,
+                )
+                self.events.put(("sent_err", (str(exc), "" if from_question else text, dismissed_q, dismissed_fb, question_obj)))
 
         threading.Thread(target=_job, daemon=True).start()
 
@@ -1671,7 +1792,14 @@ class AgydTUI:
                 self._apply_sse(*payload)
             elif kind == "sent_ok":
                 blocking = False
-                if len(payload) == 4:
+                saved_notice = ""
+                dismissed_q = None
+                orig_q = None
+                if len(payload) == 7:
+                    _, immediate, from_question, blocking, saved_notice, dismissed_q, orig_q = payload
+                elif len(payload) == 5:
+                    _, immediate, from_question, blocking, saved_notice = payload
+                elif len(payload) == 4:
                     _, immediate, from_question, blocking = payload
                 elif len(payload) == 3:
                     _, immediate, from_question = payload
@@ -1681,26 +1809,47 @@ class AgydTUI:
                 for m in self.messages:
                     if m.get("_optimistic"):
                         m["time_label"] = tr("tui.sent_now") if immediate else tr("tui.sent")
-                if blocking:
+                if blocking and from_question:
+                    # Do NOT keep a fake "✓ Answer submitted" card when Desktop is still blocking!
+                    self._restore_question_unanswered(dismissed_q, orig_q, mark_desktop_blocking=True)
+                    self._set_toast(tr("tui.toast.q_desktop_blocking"), 7.0)
+                elif saved_notice:
+                    self._set_toast(tr("tui.toast.sent_oversized", fname=saved_notice), 5.0)
+                elif blocking:
                     self._set_toast(tr("tui.toast.q_desktop_blocking"), 6.0)
                 elif from_question:
                     self._set_toast(tr("tui.toast.q_submitted"), 4.5)
                 else:
                     self._set_toast(tr("tui.toast.injected") if immediate else tr("tui.toast.sent_desktop"), 2.5)
             elif kind == "sent_err":
-                if isinstance(payload, tuple):
+                failed_text = ""
+                orig_q = None
+                if isinstance(payload, tuple) and len(payload) == 5:
+                    err_msg, failed_text, dismissed_q, dismissed_fb, orig_q = payload
+                elif isinstance(payload, tuple) and len(payload) == 4:
+                    err_msg, failed_text, dismissed_q, dismissed_fb = payload
+                elif isinstance(payload, tuple) and len(payload) == 3:
                     err_msg, dismissed_q, dismissed_fb = payload
                 else:
                     err_msg, dismissed_q, dismissed_fb = str(payload), None, None
                 self.messages = [m for m in self.messages if not m.get("_optimistic")]
                 self.is_running = False
+                if failed_text and failed_text.strip():
+                    if self.input_buf.is_empty:
+                        self.input_buf.set_text(failed_text)
+                    elif not self.input_buf.history or self.input_buf.history[-1] != failed_text:
+                        self.input_buf.history.append(failed_text)
                 if dismissed_q:
-                    self._answered_questions.discard(dismissed_q)
+                    self._restore_question_unanswered(
+                        dismissed_q,
+                        orig_q,
+                        mark_desktop_blocking=("404" in err_msg or "Desktop" in err_msg or "桌面" in err_msg),
+                    )
                     if self.active_id:
                         self._async_open_conv(self.active_id, restart_sse=False)
                 if dismissed_fb:
                     self._dismissed_feedback_artifacts.discard(dismissed_fb)
-                self._set_toast(tr("tui.toast.send_err", err=err_msg), 4.5)
+                self._set_toast(tr("tui.toast.send_err", err=err_msg), 7.0)
         return dirty
 
     def _apply_sse(self, cid: str, evt: str, data: dict[str, Any]) -> None:
@@ -1785,6 +1934,11 @@ class AgydTUI:
             set_before_modal_hook(lambda: self._suspend_native_graphics(stdscr))
             sys.stdout.write(_BRACKETED_PASTE_ON + _EXT_KEYS_ON + _MOUSE_ON_SEQ)
             sys.stdout.flush()
+            log_event(
+                "INFO",
+                "session",
+                f"agyd started url={self.client.config.base_url} gfx={self.gfx_caps.protocol}({self.gfx_caps.badge})",
+            )
             self._async_fetch_list(self.initial_conv_id)
 
             while self._running:

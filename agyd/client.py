@@ -6,6 +6,7 @@ import http.client
 import json
 import socket
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,6 +14,7 @@ from typing import Any, Callable, Iterator
 
 from . import __version__
 from .config import AgydConfig
+from .diaglog import log_event
 from .i18n import tr
 from .projects import create_local_project
 
@@ -20,9 +22,45 @@ from .projects import create_local_project
 class AgydAPIError(RuntimeError):
     """Raised when the AGY Desktop Hub returns an HTTP or connectivity error."""
 
-    def __init__(self, message: str, status_code: int = 0) -> None:
+    def __init__(self, message: str, status_code: int = 0, *, max_length: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.max_length = max_length
+
+
+def _parse_http_error_detail(err_raw: str, status_code: int) -> tuple[str, int | None]:
+    """Extract a concise error message (and optional Pydantic max_length) from Hub error JSON."""
+    raw = (err_raw or "").strip()
+    if not raw:
+        return (f"HTTP {status_code}", None)
+    try:
+        err_obj = json.loads(raw)
+    except Exception:
+        return (raw[:240], None)
+    if not isinstance(err_obj, dict):
+        return (raw[:240], None)
+    det = err_obj.get("detail")
+    if isinstance(det, list) and det:
+        parts: list[str] = []
+        max_len: int | None = None
+        for item in det[:3]:
+            if isinstance(item, dict):
+                loc = ".".join(str(x) for x in (item.get("loc") or []) if x is not None)
+                msg = str(item.get("msg") or item.get("type") or "")
+                parts.append(f"{loc}: {msg}" if loc else msg)
+                ctx = item.get("ctx")
+                if item.get("type") == "string_too_long" and isinstance(ctx, dict):
+                    try:
+                        ml = int(ctx.get("max_length") or 0)
+                        if ml > 0:
+                            max_len = ml
+                    except (TypeError, ValueError):
+                        pass
+            else:
+                parts.append(str(item)[:160])
+        return ("; ".join(p for p in parts if p)[:240] or f"HTTP {status_code}", max_len)
+    msg_s = str(det or err_obj.get("error") or raw[:240])
+    return (msg_s[:240], None)
 
 
 class AgydClient:
@@ -67,21 +105,36 @@ class AgydClient:
             headers=self._headers(content_type="application/json" if raw_body is not None else ""),
             method=method,
         )
+        t0 = time.monotonic()
         try:
             with self._opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", "replace")
                 data = json.loads(raw) if raw.strip() else {}
                 return data if isinstance(data, dict) else {"data": data}
         except urllib.error.HTTPError as exc:
-            detail = ""
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            err_raw = ""
             try:
                 err_raw = exc.read().decode("utf-8", "replace")
-                err_obj = json.loads(err_raw)
-                detail = str(err_obj.get("detail") or err_obj.get("error") or err_raw[:240])
             except Exception:
-                detail = f"HTTP {exc.code}"
-            raise AgydAPIError(f"HTTP {exc.code}: {detail}", status_code=exc.code) from exc
+                err_raw = ""
+            detail, max_len = _parse_http_error_detail(err_raw, exc.code)
+            log_event(
+                "ERROR",
+                "http",
+                f"{method} /{path.lstrip('/')} -> HTTP {exc.code} ({elapsed_ms}ms): {detail}",
+                detail=err_raw[:2000] if err_raw else f"url={url}",
+            )
+            raise AgydAPIError(f"HTTP {exc.code}: {detail}", status_code=exc.code, max_length=max_len) from exc
         except Exception as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            log_event(
+                "ERROR",
+                "http",
+                f"{method} /{path.lstrip('/')} failed ({elapsed_ms}ms): {type(exc).__name__}: {exc}",
+                detail=f"url={url} timeout={timeout}s",
+                exc=exc,
+            )
             raise AgydAPIError(tr("client.connect_err", url=self.config.base_url, exc=exc)) from exc
 
     def status(self) -> dict[str, Any]:
@@ -153,7 +206,13 @@ class AgydClient:
             body["quote_text"] = quote_text
         if model:
             body["model"] = model
-        return self._request_json("POST", f"api/v1/agy/conversations/{escaped}/send", body=body, timeout=25.0)
+        preview = prompt.replace("\n", " ")[:100]
+        log_event("INFO", "send", f"conv={conv_id[:12]} model={model or '<default>'} len={len(prompt)} preview={preview!r}")
+        t0 = time.monotonic()
+        res = self._request_json("POST", f"api/v1/agy/conversations/{escaped}/send", body=body, timeout=25.0)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        log_event("INFO", "send", f"conv={conv_id[:12]} OK ({elapsed_ms}ms) keys={sorted(res.keys())}")
+        return res
 
     def answer_question(
         self,
@@ -165,13 +224,24 @@ class AgydClient:
     ) -> dict[str, Any]:
         escaped = urllib.parse.quote(conv_id, safe="")
         body: dict[str, Any] = {"answer": answer, "handoff_to_desktop": bool(handoff_to_desktop)}
+        log_event(
+            "INFO",
+            "ask",
+            f"conv={conv_id[:12]} handoff={handoff_to_desktop} model={model or '<default>'} len={len(answer)}",
+        )
         try:
-            return self._request_json(
+            res = self._request_json(
                 "POST", f"api/v1/agy/conversations/{escaped}/answer-question", body=body, timeout=25.0
             )
+            log_event(
+                "INFO",
+                "ask",
+                f"conv={conv_id[:12]} OK resolved={res.get('resolved_question')} blocking={res.get('desktop_question_blocking')}",
+            )
+            return res
         except AgydAPIError as exc:
-            if exc.status_code == 404 and not handoff_to_desktop and answer.strip():
-                return self.send_message(conv_id, answer, model=model)
+            if exc.status_code == 404:
+                raise AgydAPIError(tr("client.ask_unsupported"), status_code=404) from exc
             raise
 
     def create_conversation(
@@ -285,8 +355,9 @@ class AgydClient:
             conn.request("GET", target, headers=self._headers(accept="text/event-stream"))
             resp = conn.getresponse()
             if resp.status >= 400:
-                detail = resp.read(240).decode("utf-8", "replace")
-                raise AgydAPIError(f"HTTP {resp.status}: {detail}", status_code=resp.status)
+                detail = resp.read(1024).decode("utf-8", "replace")
+                log_event("ERROR", "sse", f"SSE conv={conv_id[:12]} HTTP {resp.status}", detail=detail)
+                raise AgydAPIError(f"HTTP {resp.status}: {detail[:240]}", status_code=resp.status)
             event_name = ""
             data_lines: list[str] = []
             while True:

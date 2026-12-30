@@ -341,8 +341,14 @@ def render_chat_rows(
         ask = msg.get("ask_questions")
         if isinstance(ask, dict) and ask.get("questions"):
             answered = bool(ask.get("answered"))
+            is_live = bool(ask.get("interactive")) and not bool(ask.get("desktop_blocking"))
             tag = "muted" if answered else "ask_card"
-            label = tr("fmt.ask_answered") if answered else tr("fmt.ask_pending")
+            if answered:
+                label = tr("fmt.ask_answered")
+            elif is_live:
+                label = tr("fmt.ask_pending")
+            else:
+                label = tr("fmt.ask_desktop_only")
             _emit_flat(tag, truncate_width(f"  {label}", inner_w))
             for qi, q in enumerate(ask["questions"], start=1):
                 _emit_flat(tag, truncate_width(f"     {qi}. {q.get('question', '')}", inner_w))
