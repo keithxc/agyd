@@ -173,6 +173,8 @@ STRINGS: dict[str, str] = {
     "tui.today": "Today",
     "tui.toast.bg_done_one": "✓ Background done: {title} (click [✓ Done] or sidebar)",
     "tui.toast.bg_done_many": "✓ {n} background threads done (click [✓ Done×{total}])",
+    "tui.toast.bg_q_one": "❓ Background choice waiting: {title} (click ! in sidebar to answer)",
+    "tui.toast.new_q": "❓ AGY asks a question: click [Answer] or press ^Y",
     "tui.toast.auto_flush": "✓ Turn done — sending next queued prompt…",
     "tui.toast.loaded_older": "Loaded {n} older messages",
     "tui.toast.older_err": "Failed to load history: {err}",

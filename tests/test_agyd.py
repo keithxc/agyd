@@ -2016,6 +2016,168 @@ def test_ime_burst_survives_recreated_curses_windows_in_prompt_modal(monkeypatch
         tp._PENDING_RAW.pop(0, None)
 
 
+def test_background_ask_question_interception_tab_switch_and_disconnect_handoff(tmp_path: Path, monkeypatch: Any) -> None:
+    import time
+    from agyd.approvals import ApprovalCoordinator, REMOTE_ASK_QUESTION_MARKER, extract_ask_questions, is_ask_question_tool
+    from agyd.tui import AgydTUI
+
+    # 0) Tool name variants & camelCase isMultiSelect normalization
+    assert is_ask_question_tool("ask_question") is True
+    assert is_ask_question_tool("ask_user_question") is True
+    assert is_ask_question_tool("CORTEX_STEP_TYPE_ASK_QUESTION") is True
+    norm_qs = extract_ask_questions(
+        {"questions": [{"question": "Pick features", "options": ["A", "B"], "isMultiSelect": True}]}
+    )
+    assert len(norm_qs) == 1 and norm_qs[0]["is_multi_select"] is True
+
+    # 1) No active remote client -> PreToolUse passes through immediately to Desktop
+    coord = ApprovalCoordinator()
+    res_idle = coord.handle_pre_tool_use(
+        conv_id="conv-bg-a",
+        tool_name="ask_question",
+        tool_args={"questions": [{"question": "Route?", "options": ["Plan A", "Plan B"]}]},
+        step_idx=34,
+        timeout_sec=10.0,
+    )
+    assert res_idle == {}
+
+    # 2) Client viewing Conv B -> background Conv A ask_question IS intercepted!
+    coord.register_connected_viewer("conv-active-b")
+    hook_out: dict[str, Any] = {}
+    hook_done = threading.Event()
+
+    def _run_hook() -> None:
+        hook_out["res"] = coord.handle_pre_tool_use(
+            conv_id="conv-bg-a",
+            tool_name="ask_question",
+            tool_args={"questions": [{"question": "Route?", "options": ["Plan A", "Plan B"]}]},
+            step_idx=34,
+            timeout_sec=10.0,
+        )
+        hook_done.set()
+
+    th = threading.Thread(target=_run_hook, daemon=True)
+    th.start()
+
+    deadline = time.monotonic() + 2.0
+    while not coord.get_pending_question("conv-bg-a") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    live_q = coord.get_pending_question("conv-bg-a")
+    assert live_q is not None and live_q["interactive"] is True and live_q["desktop_blocking"] is False
+    assert coord.pending_question_ids() == {"conv-bg-a"}
+    assert coord.pending_counts_by_conversation().get("conv-bg-a") == 1
+
+    # 3) Switching tabs (Conv B -> Conv A) keeps Conv A's live question alive!
+    coord.register_connected_viewer("conv-bg-a")
+    coord.unregister_connected_viewer("conv-active-b", grace_sec=0.05)
+    time.sleep(0.12)
+    assert not hook_done.is_set()
+    assert coord.get_pending_question("conv-bg-a") is not None
+
+    ans = coord.resolve_question("conv-bg-a", answer_text="I choose: Plan A")
+    assert ans["ok"] is True and ans["resolved_question"] is True
+    assert hook_done.wait(timeout=2.0)
+    assert hook_out["res"]["decision"] == "deny"
+    assert REMOTE_ASK_QUESTION_MARKER in hook_out["res"]["reason"]
+    assert "Plan A" in hook_out["res"]["reason"]
+    coord.unregister_connected_viewer("conv-bg-a", grace_sec=0.0)
+
+    # 4) All remote clients quit -> pending question auto-hands back to Desktop (`allow`)
+    coord2 = ApprovalCoordinator()
+    coord2.register_connected_viewer("conv-only")
+    handoff_out: dict[str, Any] = {}
+    handoff_done = threading.Event()
+
+    def _run_hook2() -> None:
+        handoff_out["res"] = coord2.handle_pre_tool_use(
+            conv_id="conv-bg-c",
+            tool_name="ask_user_question",
+            tool_args={"questions": [{"question": "Continue?", "options": ["Yes", "No"]}]},
+            step_idx=12,
+            timeout_sec=10.0,
+        )
+        handoff_done.set()
+
+    threading.Thread(target=_run_hook2, daemon=True).start()
+    deadline2 = time.monotonic() + 2.0
+    while not coord2.get_pending_question("conv-bg-c") and time.monotonic() < deadline2:
+        time.sleep(0.01)
+    assert coord2.get_pending_question("conv-bg-c") is not None
+    coord2.unregister_connected_viewer("conv-only", grace_sec=0.05)
+    assert handoff_done.wait(timeout=2.0)
+    assert handoff_out["res"]["decision"] == "allow"
+
+    # 5) TUI alerts on background pending question and never marks live interactive question superseded
+    client = AgydClient(AgydConfig(hub_url="http://127.0.0.1:8790", config_path=tmp_path / "cfg.json"))
+    app = AgydTUI(client)
+    bells: list[int] = []
+    monkeypatch.setattr(app, "_ring_bell", lambda: bells.append(1))
+    monkeypatch.setattr(app, "_async_open_conv", lambda cid, restart_sse=True: None)
+    app.active_id = "conv-active-b"
+    app.messages = [{"role": "assistant", "step_index": 50, "text": "Latest assistant text"}]
+    assert (
+        app._is_question_resolved(
+            "conv-active-b",
+            {
+                "approval_id": "agydq_live",
+                "step_index": 10,
+                "interactive": True,
+                "desktop_blocking": False,
+                "answered": False,
+                "questions": [{"question": "Choose", "options": ["A", "B"]}],
+            },
+        )
+        is False
+    )
+    proj_list = [{"id": "p1", "name": "agyd", "is_git": True, "is_system": False}]
+    app.events.put(
+        (
+            "list_ok",
+            (
+                {
+                    "bridge": {"can_send": True},
+                    "projects": proj_list,
+                    "conversations": [
+                        {"id": "conv-active-b", "title": "Current", "project_id": "p1", "is_running": False},
+                        {"id": "conv-bg-a", "title": "BG Task", "project_id": "p1", "is_running": True, "has_pending_question": False},
+                    ],
+                },
+                "",
+            ),
+        )
+    )
+    app._drain_events()
+    assert len(bells) == 0
+
+    app.events.put(
+        (
+            "list_ok",
+            (
+                {
+                    "bridge": {"can_send": True},
+                    "projects": proj_list,
+                    "conversations": [
+                        {"id": "conv-active-b", "title": "Current", "project_id": "p1", "is_running": False},
+                        {
+                            "id": "conv-bg-a",
+                            "title": "BG Task",
+                            "project_id": "p1",
+                            "is_running": True,
+                            "pending_approval_count": 1,
+                            "has_pending_question": True,
+                        },
+                    ],
+                },
+                "",
+            ),
+        )
+    )
+    app._drain_events()
+    assert len(bells) == 1
+    assert "BG Task" in app.toast
+
+
+
 
 
 

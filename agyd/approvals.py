@@ -47,6 +47,11 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_ask_question_tool(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return low in ("ask_question", "ask_user_question", "cortex_step_type_ask_question")
+
+
 def extract_ask_questions(tool_args: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Normalize `ask_question` tool arguments into a clean list of question dicts."""
     if not isinstance(tool_args, dict):
@@ -72,7 +77,7 @@ def extract_ask_questions(tool_args: dict[str, Any] | None) -> list[dict[str, An
             {
                 "question": q_text,
                 "options": opts,
-                "is_multi_select": bool(item.get("is_multi_select")),
+                "is_multi_select": bool(item.get("is_multi_select") or item.get("isMultiSelect")),
             }
         )
     return out
@@ -159,6 +164,7 @@ class ApprovalCoordinator:
         self._viewer_streams: dict[str, int] = {}
         self._connected_seen: dict[str, float] = {}
         self._connected_streams: dict[str, int] = {}
+        self._last_client_seen: float = 0.0
         self._mode_override: dict[str, bool] = {}
         self._session_allow: dict[str, set[str]] = {}
 
@@ -178,22 +184,31 @@ class ApprovalCoordinator:
             except Exception:
                 pass
 
-    def touch_connected_viewer(self, conv_id: str) -> None:
-        if not conv_id:
-            return
+    def touch_active_client(self) -> None:
+        """Record interactive remote UI activity (TUI/Web/iOS list poll or detail view)."""
         with self._lock:
-            self._connected_seen[conv_id] = time.monotonic()
+            self._last_client_seen = time.monotonic()
+
+    def touch_connected_viewer(self, conv_id: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._last_client_seen = now
+            if conv_id:
+                self._connected_seen[conv_id] = now
 
     def register_connected_viewer(self, conv_id: str) -> None:
         if not conv_id:
             return
+        now = time.monotonic()
         with self._lock:
             self._connected_streams[conv_id] = self._connected_streams.get(conv_id, 0) + 1
-            self._connected_seen[conv_id] = time.monotonic()
+            self._connected_seen[conv_id] = now
+            self._last_client_seen = now
 
-    def unregister_connected_viewer(self, conv_id: str, *, grace_sec: float = 5.0) -> None:
+    def unregister_connected_viewer(self, conv_id: str, *, grace_sec: float = 6.0) -> None:
         if not conv_id:
             return
+        disconnect_ts = time.monotonic()
         with self._lock:
             remaining = max(0, self._connected_streams.get(conv_id, 0) - 1)
             if remaining > 0:
@@ -201,10 +216,12 @@ class ApprovalCoordinator:
                 return
             self._connected_streams.pop(conv_id, None)
             if grace_sec > 0.0:
-                self._connected_seen[conv_id] = time.monotonic()
+                self._connected_seen[conv_id] = disconnect_ts
             else:
                 self._connected_seen.pop(conv_id, None)
-                self._release_pending_question_locked(conv_id, "Remote client disconnected; handing back to Desktop")
+                if not any(v > 0 for v in self._connected_streams.values()) and not any(v > 0 for v in self._viewer_streams.values()):
+                    for qcid in list(self._pending_questions.keys()):
+                        self._release_pending_question_locked(qcid, "Remote client disconnected; handing back to Desktop")
                 return
 
         def _deferred_release() -> None:
@@ -213,16 +230,24 @@ class ApprovalCoordinator:
                 if self._connected_streams.get(conv_id, 0) > 0:
                     return
                 self._connected_seen.pop(conv_id, None)
-                self._release_pending_question_locked(conv_id, "Remote client disconnected; handing back to Desktop")
+                # Keep pending questions alive if user merely switched tabs inside agyd TUI/Larum!
+                if any(v > 0 for v in self._connected_streams.values()) or any(v > 0 for v in self._viewer_streams.values()):
+                    return
+                if self._last_client_seen > disconnect_ts:
+                    return
+                for qcid in list(self._pending_questions.keys()):
+                    self._release_pending_question_locked(qcid, "Remote client disconnected; handing back to Desktop")
 
         threading.Thread(target=_deferred_release, daemon=True).start()
 
     def register_approval_viewer(self, conv_id: str) -> None:
         if not conv_id:
             return
+        now = time.monotonic()
         with self._lock:
             self._viewer_streams[conv_id] = self._viewer_streams.get(conv_id, 0) + 1
-            self._viewer_seen[conv_id] = time.monotonic()
+            self._viewer_seen[conv_id] = now
+            self._last_client_seen = now
 
     def unregister_approval_viewer(self, conv_id: str) -> None:
         if not conv_id:
@@ -238,8 +263,10 @@ class ApprovalCoordinator:
     def touch_approval_viewer(self, conv_id: str) -> None:
         if not conv_id:
             return
+        now = time.monotonic()
         with self._lock:
-            self._viewer_seen[conv_id] = time.monotonic()
+            self._viewer_seen[conv_id] = now
+            self._last_client_seen = now
 
     def has_connected_viewer(self, conv_id: str, *, viewer_ttl_sec: float = 25.0) -> bool:
         with self._lock:
@@ -247,6 +274,16 @@ class ApprovalCoordinator:
                 return True
             seen = max(self._connected_seen.get(conv_id, 0.0), self._viewer_seen.get(conv_id, 0.0))
             return seen > 0.0 and (time.monotonic() - seen) <= viewer_ttl_sec
+
+    def has_active_client(self, *, client_ttl_sec: float = 25.0) -> bool:
+        """True if ANY interactive agyd/Larum UI client is currently connected (even viewing another thread)."""
+        now = time.monotonic()
+        with self._lock:
+            if any(v > 0 for v in self._connected_streams.values()) or any(v > 0 for v in self._viewer_streams.values()):
+                return True
+            if self._last_client_seen > 0.0 and (now - self._last_client_seen) <= client_ttl_sec:
+                return True
+            return any((now - t) <= client_ttl_sec for t in self._connected_seen.values())
 
     def set_approval_mode(self, conv_id: str, enabled: bool) -> bool:
         with self._lock:
@@ -383,12 +420,23 @@ class ApprovalCoordinator:
         items.sort(key=lambda r: str(r.get("created_at") or ""))
         return items
 
+    def pending_question_ids(self) -> set[str]:
+        now = time.monotonic()
+        with self._lock:
+            return {
+                cid
+                for cid, entry in self._pending_questions.items()
+                if not entry.event.is_set() and entry.expires_monotonic > now
+            }
+
     def pending_counts_by_conversation(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for item in self.list_pending():
             cid = str(item.get("conversation_id") or "")
             if cid:
                 counts[cid] = counts.get(cid, 0) + 1
+        for cid in self.pending_question_ids():
+            counts[cid] = counts.get(cid, 0) + 1
         return counts
 
     def _handle_ask_question_pre_tool(
@@ -399,7 +447,7 @@ class ApprovalCoordinator:
         step_idx: int,
         timeout_sec: float,
     ) -> dict[str, Any]:
-        if not self.has_connected_viewer(conv_id):
+        if not self.has_connected_viewer(conv_id) and not self.has_active_client():
             return {}
         questions = extract_ask_questions(tool_args)
         if not questions:
@@ -459,7 +507,7 @@ class ApprovalCoordinator:
         """Called synchronously by PreToolUse hook; blocks only while an agyd client is actively attached."""
         if not conv_id:
             return {}
-        if (tool_name or "").strip() == "ask_question":
+        if is_ask_question_tool(tool_name):
             return self._handle_ask_question_pre_tool(
                 conv_id=conv_id, tool_args=tool_args, step_idx=step_idx, timeout_sec=timeout_sec
             )

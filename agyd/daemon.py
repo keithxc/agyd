@@ -32,7 +32,7 @@ if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
 
 from agyd import __version__
-from agyd.approvals import ApprovalCoordinator
+from agyd.approvals import ApprovalCoordinator, is_ask_question_tool
 from agyd.bridge_plugin import (
     DEFAULT_BRIDGE_HOST,
     DEFAULT_BRIDGE_PORT,
@@ -361,6 +361,7 @@ class AgydDaemonService:
             return dict(self._conv_meta.get(conv_id) or {})
 
     def list_conversations(self, *, limit: int = 100, include_archived: bool = False) -> dict[str, Any]:
+        self.approvals.touch_active_client()
         bridge = self.bridge_status()
         projects = scan_local_projects(self.projects_dir)
         proj_names = {str(p["id"]): str(p.get("name") or "") for p in projects}
@@ -442,6 +443,7 @@ class AgydDaemonService:
                     merged[cid] = cur
 
         pending_counts = self.approvals.pending_counts_by_conversation()
+        pending_q_ids = self.approvals.pending_question_ids()
         items: list[dict[str, Any]] = []
         for cur in merged.values():
             if authoritative_ids is not None and str(cur.get("id") or "") not in authoritative_ids:
@@ -454,6 +456,7 @@ class AgydDaemonService:
             cur["is_running"] = cur.get("run_state") == "RUN_STATE_RUNNING"
             cur["time_label"] = format_relative_age(str(cur.get("updated_at") or ""))
             cur["pending_approval_count"] = int(pending_counts.get(str(cur["id"]), 0))
+            cur["has_pending_question"] = str(cur["id"]) in pending_q_ids
             items.append(cur)
 
         items.sort(
@@ -767,13 +770,30 @@ class AgydDaemonService:
         target_id = root_id if (is_subagent and _CONV_ID_RE.match(root_id)) else conv_id
         if not _CONV_ID_RE.match(target_id):
             return {}
-        return self.approvals.handle_pre_tool_use(
+        tool_name = str(payload.get("tool_name") or "")
+        tool_args = payload.get("tool_args") if isinstance(payload.get("tool_args"), dict) else {}
+        is_ask = is_ask_question_tool(tool_name)
+        active_client = self.approvals.has_active_client()
+        if is_ask:
+            log_event(
+                "INFO",
+                "pre_tool",
+                f"ask_question received conv={target_id[:12]} active_client={active_client} viewer={self.approvals.has_connected_viewer(target_id)}",
+            )
+        res = self.approvals.handle_pre_tool_use(
             conv_id=target_id,
-            tool_name=str(payload.get("tool_name") or ""),
-            tool_args=payload.get("tool_args") if isinstance(payload.get("tool_args"), dict) else {},
+            tool_name=tool_name,
+            tool_args=tool_args,
             step_idx=int(payload.get("step_idx") or 0),
             timeout_sec=float(payload.get("timeout_sec") or 150.0),
         )
+        if is_ask or res:
+            log_event(
+                "INFO",
+                "pre_tool",
+                f"conv={target_id[:12]} tool={tool_name} -> decision={res.get('decision', 'passthrough')}",
+            )
+        return res
 
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):

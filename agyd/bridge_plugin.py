@@ -184,7 +184,7 @@ def install_bridge_plugin(
             ],
             "PreToolUse": [
                 {
-                    "matcher": "ask_question",
+                    "matcher": "ask_question|ask_user_question",
                     "hooks": [{"type": "command", "command": hook_cmd, "timeout": 600}],
                 },
                 {
@@ -588,13 +588,20 @@ def run_hook_forwarder() -> int:
         if hook_name == "PreToolUse":
             pre_timeout = int(os.environ.get("AGYD_APPROVAL_TIMEOUT", "160"))
             ask_timeout = int(os.environ.get("AGYD_QUESTION_TIMEOUT", "570"))
-            wait_timeout = ask_timeout if tool_name == "ask_question" else pre_timeout
+            wait_timeout = (
+                ask_timeout
+                if tool_name.strip().lower() in ("ask_question", "ask_user_question", "cortex_step_type_ask_question")
+                else pre_timeout
+            )
+            raw_args = tool_call.get("args")
+            if not isinstance(raw_args, dict):
+                raw_args = evt.get("toolInput") if isinstance(evt.get("toolInput"), dict) else {}
             pre_payload: dict[str, Any] = {
                 "conversation_id": conv_id,
                 "root_conversation_id": root_id,
                 "is_subagent": bool(root_id and root_id != conv_id),
                 "tool_name": tool_name,
-                "tool_args": tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {},
+                "tool_args": raw_args,
                 "step_idx": int(evt.get("stepIdx") or 0),
                 "timeout_sec": wait_timeout,
             }

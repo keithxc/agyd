@@ -138,6 +138,7 @@ class AgydTUI:
         self.run_started_at: float = 0.0
         self.completed_info: dict[str, Any] | None = None
         self._known_running_ids: set[str] = set()
+        self._known_pending_q_ids: set[str] = set()
         self._list_initialized: bool = False
         self.unread_done_ids: set[str] = set()
         self._last_term_title: str = ""
@@ -1340,6 +1341,8 @@ class AgydTUI:
         q_key = self._question_key(conv_id, q)
         if q_key and q_key in self._answered_questions:
             return True
+        if q.get("interactive") and not q.get("desktop_blocking"):
+            return False
         q_step = int(q.get("step_index") or 0)
         # Only a later assistant turn (not a queued user message) proves a blocking ask_question finished
         if q_step > 0 and self._latest_assistant_step() > q_step:
@@ -1362,7 +1365,8 @@ class AgydTUI:
                 continue
             q_step = int(ask.get("step_index") or m.get("step_index") or 0)
             q_key = self._question_key(conv_id, {**ask, "step_index": q_step})
-            superseded = q_step > 0 and latest_asst > q_step
+            is_live = bool(ask.get("interactive")) and not bool(ask.get("desktop_blocking"))
+            superseded = q_step > 0 and latest_asst > q_step and not is_live
             should_be_answered = bool(ask.get("answered")) or superseded or bool(q_key and q_key in self._answered_questions)
             if should_be_answered and not ask.get("answered"):
                 new_ask = dict(ask)
@@ -1651,6 +1655,23 @@ class AgydTUI:
                         else:
                             self._set_toast(tr("tui.toast.bg_done_many", n=len(finished_bg), total=len(self.unread_done_ids)), 8.0)
                 self._known_running_ids = cur_running
+                cur_pending_q = {
+                    str(c.get("id") or "")
+                    for c in self.conversations
+                    if c.get("has_pending_question") and c.get("id")
+                }
+                if self._list_initialized:
+                    new_bg_q = [
+                        c
+                        for c in self.conversations
+                        if str(c.get("id") or "") in (cur_pending_q - self._known_pending_q_ids)
+                        and str(c.get("id") or "") != self.active_id
+                    ]
+                    if new_bg_q:
+                        self._ring_bell()
+                        first_q_title = str(new_bg_q[0].get("title") or new_bg_q[0].get("id", "")[:8])
+                        self._set_toast(tr("tui.toast.bg_q_one", title=first_q_title), 8.0)
+                self._known_pending_q_ids = cur_pending_q
                 self._list_initialized = True
 
                 target = wanted or (fallback_after_missing if active_missing else self.active_id) or self.initial_conv_id
@@ -1858,6 +1879,11 @@ class AgydTUI:
         if evt == "state":
             was_running = self.is_running
             prev_apr = self.pending_approvals[0]["id"] if self.pending_approvals else ""
+            prev_q_aid = (
+                str(self.active_question.get("approval_id") or "")
+                if isinstance(self.active_question, dict) and self.active_question.get("interactive")
+                else ""
+            )
             self.is_running = bool(data.get("is_running"))
             self.active_tool = str(data.get("active_tool") or "")
             if "steps" in data:
@@ -1878,9 +1904,19 @@ class AgydTUI:
             if not was_running and self.is_running:
                 self.run_started_at = time.monotonic()
                 self.completed_info = None
+            new_q_aid = (
+                str(self.active_question.get("approval_id") or "")
+                if isinstance(self.active_question, dict)
+                and self.active_question.get("interactive")
+                and not self.active_question.get("desktop_blocking")
+                else ""
+            )
             if self.pending_approvals and self.pending_approvals[0]["id"] != prev_apr:
                 self._ring_bell()
                 self._set_toast(tr("tui.toast.new_apr"), 6.0)
+            elif new_q_aid and new_q_aid != prev_q_aid:
+                self._ring_bell()
+                self._set_toast(tr("tui.toast.new_q"), 6.0)
             if was_running and not self.is_running:
                 if self.queued_messages:
                     self._set_toast(tr("tui.toast.auto_flush"), 3.0)

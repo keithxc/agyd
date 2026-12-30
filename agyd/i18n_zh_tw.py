@@ -166,6 +166,8 @@ STRINGS: dict[str, str] = {
     "tui.today": "今天",
     "tui.toast.bg_done_one": "✓ 背景對話已完成: {title}（點頂部 [✓ 完成] 或左側檢視）",
     "tui.toast.bg_done_many": "✓ {n} 個背景對話已完成（點頂部 [✓ 完成×{total}] 檢視）",
+    "tui.toast.bg_q_one": "❓ 背景對話等待選擇: {title}（點左側 ! 切換並作答）",
+    "tui.toast.new_q": "❓ AGY 等待你選擇：點擊底部 [作答] 或按 ^Y",
     "tui.toast.auto_flush": "✓ 本輪已完成，自動發送佇列中的下一則…",
     "tui.toast.loaded_older": "已載入 {n} 則更早訊息",
     "tui.toast.older_err": "載入歷史失敗: {err}",
