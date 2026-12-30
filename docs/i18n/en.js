@@ -95,7 +95,7 @@ window.AGYD_LOCALES.en = {
   "arch.n1.d": "macOS Terminal, iTerm2, Ghostty, WezTerm, Windows Terminal, WSL, or tmux — speaks SGR 1006 mouse & OSC 52 copy.",
   "arch.n2.t": "agyd (Python 3.10+ Stdlib)",
   "arch.n2.d": "Zero-dependency curses renderer, CJK width wrapper, multi-line buffer, and thread-safe REST + W3C SSE client.",
-  "arch.n3.t": "AGY Desktop Hub (127.0.0.1:8780)",
+  "arch.n3.t": "agyd serve Daemon (127.0.0.1:8790)",
   "arch.n3.d": "Exposes clean /api/v1/agy/... JSON & SSE routes bridged straight into the running Antigravity Desktop Sidecar.",
   "arch.n4.t": "Remembered Host-Local Config",
   "arch.n4.d": "Stores optional remote URL, model inheritance, theme, and panel collapse preferences in ~/.config/agyd/config.json (0600).",

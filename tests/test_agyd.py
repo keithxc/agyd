@@ -25,19 +25,19 @@ from agyd.formatters import (
 
 @pytest.fixture(autouse=True)
 def _isolate_diag_log(tmp_path: Path, monkeypatch: Any) -> None:
-    """Keep pytest diagnostic log entries out of the user's real ~/.local/state/agyd/agyd.log."""
+    """Keep pytest diagnostic log entries and auto-daemon isolated from host user state."""
     monkeypatch.setenv("AGYD_LOG_FILE", str(tmp_path / "pytest-agyd.log"))
+    monkeypatch.setenv("AGYD_NO_AUTO_DAEMON", "1")
 
 
 def test_config_persistence_and_precedence(tmp_path: Path, monkeypatch: Any) -> None:
     cfg_file = tmp_path / "agyd.json"
+    monkeypatch.delenv("AGYD_URL", raising=False)
     monkeypatch.delenv("AGYD_HUB_URL", raising=False)
-    monkeypatch.delenv("LARUM_HUB_URL", raising=False)
     monkeypatch.delenv("AGYD_API_TOKEN", raising=False)
-    monkeypatch.delenv("LARUM_API_TOKEN", raising=False)
 
-    saved = save_config(hub_url="http://192.0.2.10:8780", api_token="demo-token-123", default_model="gemini-4-neon-high", config_path=cfg_file)
-    assert saved.base_url == "http://192.0.2.10:8780"
+    saved = save_config(hub_url="http://192.0.2.10:8790", api_token="demo-token-123", default_model="gemini-4-neon-high", config_path=cfg_file)
+    assert saved.base_url == "http://192.0.2.10:8790"
     assert saved.api_token == "demo-token-123"
     assert saved.default_model == "gemini-4-neon-high"
     assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
@@ -106,7 +106,8 @@ def test_client_rest_sse_and_cli_against_mock_hub(capsys: Any) -> None:
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            assert self.headers.get("X-Larum-Token") == "test-tok"
+            assert self.headers.get("X-Agyd-Token") == "test-tok"
+            assert self.headers.get("Authorization") == "Bearer test-tok"
             if self.path == "/api/v1/agy/status":
                 self._send_json(200, {"sidecar_running": True, "can_send": True, "can_create": True, "hooks_installed": True, "has_ls_env": True})
             elif self.path.startswith("/api/v1/agy/conversations?"):
@@ -1063,6 +1064,206 @@ def test_answer_question_404_does_not_silently_fallback_to_send(tmp_path: Path, 
         client.answer_question("conv-404", answer="1. Choice -> A")
     assert exc_info.value.status_code == 404
     assert send_called == []
+
+
+def test_standalone_daemon_bridge_setup_hooks_and_large_send(tmp_path: Path) -> None:
+    import time
+    import urllib.request
+    from agyd.bridge_plugin import install_bridge_plugin, load_or_create_bridge_state, uninstall_bridge_plugin
+    from agyd.daemon import AgydDaemonService, create_daemon_server
+
+    plugins_root = tmp_path / "plugins"
+    brain_dir = tmp_path / "brain"
+    projects_dir = tmp_path / "projects"
+    state_path = tmp_path / "state" / "bridge.json"
+
+    # 1) Start a mock agyd-bridge Sidecar to verify sidecar RPCs & 15KB prompt passthrough
+    sidecar_sent: list[dict[str, Any]] = []
+    cid = "11111111-2222-3333-4444-555555555555"
+
+    state_init = load_or_create_bridge_state(state_path=state_path, port=0)
+    secret = state_init["secret"]
+
+    class MockSidecar(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            pass
+
+        def _reply(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            assert self.headers.get("X-Agyd-Bridge-Secret") == secret
+            if self.path == "/status":
+                self._reply(200, {"ok": True, "has_agentapi": True, "has_ls_env": True, "port": self.server.server_address[1]})
+            else:
+                self._reply(404, {"ok": False})
+
+        def do_POST(self) -> None:
+            assert self.headers.get("X-Agyd-Bridge-Secret") == secret
+            n = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
+            if self.path == "/conversations/list":
+                self._reply(
+                    200,
+                    {
+                        "ok": True,
+                        "data": {
+                            "conversations": [
+                                {
+                                    "id": cid,
+                                    "annotations": {"title": "Standalone Test Thread", "pinned": True},
+                                    "metadata": {"projectId": ""},
+                                    "state": {"summary": "Standalone", "runState": "RUN_STATE_IDLE", "updateTime": "2026-12-30T03:00:00Z"},
+                                }
+                            ]
+                        },
+                    },
+                )
+            elif self.path == "/conversations/get":
+                self._reply(
+                    200,
+                    {
+                        "ok": True,
+                        "data": {
+                            "conversation": {
+                                "id": cid,
+                                "annotations": {"title": "Standalone Test Thread", "pinned": True},
+                                "metadata": {},
+                                "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-30T03:00:00Z"},
+                            }
+                        },
+                    },
+                )
+            elif self.path == "/conversations/send":
+                sidecar_sent.append(body)
+                self._reply(200, {"ok": True, "stdout": "sent"})
+            else:
+                self._reply(200, {"ok": True})
+
+    sidecar_srv = HTTPServer(("127.0.0.1", 0), MockSidecar)
+    sidecar_port = sidecar_srv.server_address[1]
+    threading.Thread(target=sidecar_srv.serve_forever, daemon=True).start()
+
+    # 2) Install agyd-bridge plugin & verify manifests
+    inst = install_bridge_plugin(
+        plugins_root=plugins_root,
+        state_path=state_path,
+        bridge_port=sidecar_port,
+        daemon_url="http://127.0.0.1:8790",
+    )
+    assert inst["ok"] is True
+    assert (plugins_root / "agyd-bridge" / "plugin.json").is_file()
+    assert (plugins_root / "agyd-bridge" / "hooks.json").is_file()
+    assert (plugins_root / "agyd-bridge" / "sidecars" / "bridge" / "sidecar.json").is_file()
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+
+    # 3) Write transcript with TODO steps & artifact
+    logs_dir = brain_dir / cid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    art_file = brain_dir / cid / "plan.md"
+    art_file.write_text("# Standalone Plan\n\n- Ready\n", encoding="utf-8")
+    t_entries = [
+        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-30T02:59:00Z", "content": "<USER_REQUEST>\nHello standalone\n</USER_REQUEST>"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "model": "gemini-4-neon-xhigh",
+            "created_at": "2026-12-30T02:59:10Z",
+            "tool_calls": [
+                {"name": "update_steps", "args": {"steps": [{"title": "Ship standalone daemon", "status": "done"}]}},
+                {"name": "write_file", "args": {"Path": str(art_file), "ArtifactMetadata": {"Summary": "Plan", "UserFacing": True, "RequestFeedback": False}}},
+            ],
+            "content": "Standalone daemon ready.",
+        },
+    ]
+    (logs_dir / "transcript.jsonl").write_text("\n".join(json.dumps(e) for e in t_entries) + "\n", encoding="utf-8")
+
+    # 4) Start standalone AgydDaemonService server
+    svc = AgydDaemonService(
+        brain_dir=brain_dir,
+        projects_dir=projects_dir,
+        plugins_root=plugins_root,
+        bridge_state_path=state_path,
+        api_token="agyd-secret-tok",
+    )
+    daemon_srv = create_daemon_server(svc, host="127.0.0.1", port=0)
+    daemon_port = daemon_srv.server_address[1]
+    threading.Thread(target=daemon_srv.serve_forever, daemon=True).start()
+
+    try:
+        client = AgydClient(AgydConfig(hub_url=f"http://127.0.0.1:{daemon_port}", api_token="agyd-secret-tok"))
+        st = client.status()
+        assert st["sidecar_installed"] is True and st["sidecar_running"] is True and st["can_send"] is True
+
+        listed = client.list_conversations(limit=20)
+        assert len(listed["conversations"]) == 1
+        assert listed["conversations"][0]["title"] == "Standalone Test Thread"
+
+        det = client.get_detail(cid, limit=40)
+        assert len(det["messages"]) == 2
+        assert det["steps"] == [{"title": "Ship standalone daemon", "status": "done"}]
+        assert any(a["filename"] == "plan.md" for a in det["artifacts"])
+        art_doc = client.get_artifact(cid, str(art_file))
+        assert "Standalone Plan" in art_doc["content"]
+
+        # 5) 15,000-char large paste sends straight through with ZERO 4000-char 422 limit!
+        big_prompt = "x" * 15000
+        send_res = client.send_message(cid, big_prompt, model="gemini-4-neon-xhigh")
+        assert send_res["ok"] is True
+        assert len(sidecar_sent[-1]["prompt"]) == 15000
+
+        # 6) Live PreToolUse ask_question hook interception -> resolved directly via /answer-question!
+        hook_result: dict[str, Any] = {}
+
+        def _fire_ask_hook() -> None:
+            payload = {
+                "conversation_id": cid,
+                "tool_name": "ask_question",
+                "step_idx": 5,
+                "timeout_sec": 10,
+                "tool_args": {"questions": [{"question": "Pick engine?", "options": ["Standalone", "Legacy"], "is_multi_select": False}]},
+            }
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{daemon_port}/api/v1/agy/hook/pre-tool",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Agyd-Bridge-Secret": secret},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                hook_result.update(json.loads(resp.read().decode("utf-8")))
+
+        t_hook = threading.Thread(target=_fire_ask_hook, daemon=True)
+        t_hook.start()
+        deadline = time.monotonic() + 3.0
+        live_q = None
+        while time.monotonic() < deadline:
+            d2 = client.get_detail(cid, limit=10)
+            if d2.get("active_question") and d2["active_question"].get("interactive"):
+                live_q = d2["active_question"]
+                break
+            time.sleep(0.03)
+        assert live_q is not None and live_q["interactive"] is True
+
+        ans_res = client.answer_question(cid, answer="1. Pick engine? -> Standalone")
+        assert ans_res["ok"] is True and ans_res["resolved_question"] is True
+        t_hook.join(timeout=3.0)
+        assert hook_result.get("decision") == "deny"
+        assert "REMOTE_ASK_QUESTION_ANSWERED" in str(hook_result.get("reason") or "")
+        assert "Standalone" in str(hook_result.get("reason") or "")
+
+        assert uninstall_bridge_plugin(plugins_root=plugins_root) is True
+    finally:
+        daemon_srv.shutdown()
+        daemon_srv.server_close()
+        sidecar_srv.shutdown()
+        sidecar_srv.server_close()
+
 
 
 

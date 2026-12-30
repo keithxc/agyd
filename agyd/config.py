@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_HUB_URL = "http://127.0.0.1:8780"
+DEFAULT_HUB_URL = "http://127.0.0.1:8790"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "agyd" / "config.json"
 
 
@@ -75,15 +75,14 @@ def load_config(
 
     url = (
         (hub_url or "").strip()
+        or os.environ.get("AGYD_URL", "").strip()
         or os.environ.get("AGYD_HUB_URL", "").strip()
-        or os.environ.get("LARUM_HUB_URL", "").strip()
         or str(stored.get("hub_url") or "").strip()
         or DEFAULT_HUB_URL
     )
     token = (
         (api_token or "").strip()
         or os.environ.get("AGYD_API_TOKEN", "").strip()
-        or os.environ.get("LARUM_API_TOKEN", "").strip()
         or str(stored.get("api_token") or "").strip()
     )
     node_id = os.environ.get("AGYD_NODE_ID", "").strip() or str(stored.get("node_id") or "").strip() or "agyd-tui"

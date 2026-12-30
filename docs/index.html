@@ -194,7 +194,7 @@
                 <div class="tui-screen">
                   <div class="term-topbar">
                     <span class="t-accent">● agyd</span>
-                    <span class="t-muted">127.0.0.1:8780</span>
+                    <span class="t-muted">127.0.0.1:8790</span>
                     <span class="term-pills">
                       <span class="t-pill t-green">[Turbo▾]</span>
                       <span class="t-pill t-cyan">[Neon High▾]</span>
@@ -521,7 +521,10 @@ ln -sf "$PWD/bin/agyd" ~/.local/bin/agyd
                 </button>
                 <span class="copy-tip" role="status"></span>
               </span>
-              <pre role="region" aria-labelledby="cap-ssh" tabindex="0"><code id="code-ssh"># Directly on desktop host (auto-connects to 127.0.0.1:8780)
+              <pre role="region" aria-labelledby="cap-ssh" tabindex="0"><code id="code-ssh"># One-time standalone plugin install (Sidecar + PreToolUse Hooks)
+agyd setup
+
+# Directly on desktop host (auto-starts agyd serve on 127.0.0.1:8790)
 agyd
 
 # From WSL, Linux, or laptop over SSH
@@ -651,7 +654,7 @@ agyd diff 1</code></pre>
           </li>
           <li class="principle-card">
             <span class="principle-num" aria-hidden="true">03</span>
-            <h3 data-i18n="arch.n3.t">AGY Desktop Hub (127.0.0.1:8780)</h3>
+            <h3 data-i18n="arch.n3.t">agyd serve Daemon (127.0.0.1:8790)</h3>
             <p data-i18n="arch.n3.d">Exposes clean /api/v1/agy/... JSON &amp; SSE routes bridged straight into the running Antigravity Desktop Sidecar.</p>
           </li>
           <li class="principle-card">

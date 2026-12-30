@@ -15,8 +15,8 @@ Connect directly to your live Antigravity Desktop workspace from any terminal or
 
 ## Why agyd?
 
-- **One Source of Truth**: Connects directly to your local or remote AGY Desktop Hub (`/api/v1/agy/...` over HTTP+JSON & W3C SSE). Zero duplicate SQLite databases or split CLI history — every message, artifact, Git diff, and approval stays 100% in sync with Antigravity Desktop.
-- **Zero External Dependencies**: Built purely on Python 3.10+ stdlib (`curses`, `urllib`, `http.client`, `json`, `threading`). Instant startup, works out of the box on macOS and Linux over SSH or tmux.
+- **Standalone & Zero External Dependencies**: Built purely on Python 3.10+ stdlib (`curses`, `http.server`, `urllib`, `json`, `threading`). `agyd` bundles its own Antigravity Desktop plugin (`agyd-bridge` Sidecar + `PreToolUse` Hooks) and lightweight local daemon (`agyd serve` on `127.0.0.1:8790`) — zero third-party hubs, zero duplicate SQLite databases, and no 4,000-char prompt ceiling.
+- **One Source of Truth (Reusable API)**: `agyd serve` exposes a clean, versioned `/api/v1/agy/...` HTTP+JSON & W3C SSE API directly over Antigravity Desktop so both `agyd` TUI/CLI and external mobile/web clients can share one bridge engine.
 - **Neovim-First Craft**: Rounded box-drawing panes, Lualine-inspired status bar, and 6 built-in 256-color palettes (`TokyoNight Night`, `Catppuccin Mocha`, `Kanagawa Wave`, `Gruvbox Dark`, `Rosé Pine`, `Everforest Dark`) — auto-detecting `~/.local/state/nvim/colorscheme`.
 - **Full Mouse + Keyboard Parity**: Wide-terminal **SGR 1006** extended mouse (> 95 columns), anchored top-bar dropdown popovers, clickable sidebar folder tree, clickable approval & send-now buttons, and full Vim-friendly keyboard navigation.
 - **SSH-Friendly Copy & Selection**: Click `[Copy]` / `[Copy Code]` on any message or code fence to copy clean unwrapped text straight to your local clipboard over SSH via **OSC 52** (plus `pbcopy` / `wl-copy` / `xclip` locally), or press `F3` for Select Mode.
@@ -38,24 +38,36 @@ ln -sf "$PWD/bin/agyd" ~/.local/bin/agyd
 pip install -e .
 ```
 
-### Run (SSH-First Recommended)
+### Setup & Run (Standalone, SSH-First)
 
-Run `agyd` directly on the machine hosting Antigravity Desktop so it connects to `http://127.0.0.1:8780` with zero remote configuration:
+1. Install the standalone `agyd-bridge` plugin into Antigravity Desktop once on the desktop host:
 
 ```bash
-# Directly on the desktop host (auto-connects to localhost:8780)
+agyd setup
+# Restart Antigravity Desktop once so it loads the `agyd-bridge` sidecar & hooks
+agyd doctor
+```
+
+2. Run `agyd` directly on the desktop host (auto-starts `agyd serve` on `http://127.0.0.1:8790` if not already running):
+
+```bash
+# Directly on the desktop host
 agyd
 
 # From any laptop, Linux workstation, or WSL over SSH
 ssh -t <desktop-host> agyd
 ```
 
-### Optional Remote Hub Mode
+### Optional Remote / Shared Daemon Mode
 
-If you want to run `agyd` on a separate client machine over a private tailnet / LAN:
+Run `agyd serve` persistently on the desktop host so external clients or remote machines over a private tailnet / LAN can connect:
 
 ```bash
-agyd config --set-url http://<hub-host>:8780 --set-token <your-api-token>
+# On the desktop host
+agyd serve --host 0.0.0.0 --port 8790 --token <your-api-token>
+
+# On a remote client machine
+agyd config --set-url http://<desktop-host>:8790 --set-token <your-api-token>
 agyd doctor
 agyd
 ```
@@ -68,13 +80,15 @@ Configuration and remembered UI preferences (last model, theme, sidebar/thought/
 
 | Command | Description |
 | :--- | :--- |
-| `agyd` | Launch full-screen Neovim-styled split-pane Curses TUI (falls back to inline REPL when non-TTY or `--plain`) |
+| `agyd` | Launch full-screen Neovim-styled split-pane Curses TUI (auto-starts local `agyd serve` daemon on `127.0.0.1:8790`) |
+| `agyd setup [--uninstall]` | Install (or remove) the standalone `agyd-bridge` Antigravity Desktop plugin (Sidecar + `PreToolUse` Hooks) |
+| `agyd serve [--host ...] [--port 8790] [--token ...] [--daemon\|--stop]` | Run or manage the standalone HTTP+SSE bridge daemon for TUI and external clients |
 | `agyd ls [--archived]` | List Antigravity Desktop conversations with status, workspace, and approval indicators |
 | `agyd add-project <folder> [-n name] [--mkdir]` | Register an existing or new folder as an Antigravity Desktop Project |
 | `agyd chat [index_or_id] [-m model] [--tui]` | Open scrollback-friendly inline REPL (or attach TUI) for a conversation |
 | `agyd new [-p project] [-m model] "<prompt>"` | Create a new Desktop conversation in a project and stream output |
 | `agyd diff [index_or_id] [--scope working\|last_commit]` | Display colorized Git diff from the conversation's workspace |
-| `agyd doctor` | Verify Hub, Desktop Sidecar, Hooks, and LS environment connectivity |
+| `agyd doctor` | Verify `agyd serve` daemon, `agyd-bridge` Sidecar, Hooks, and LS environment connectivity |
 | `agyd config [--set-url ...] [--set-token ...] [--set-model ...] [--set-theme ...] [--set-lang en\|zh-TW\|zh-CN]` | Inspect or update host-local configuration |
 
 ---
@@ -95,21 +109,23 @@ Configuration and remembered UI preferences (last model, theme, sidebar/thought/
 
 ---
 
-## Architecture & Bridge API Contract
+## Architecture & Standalone Daemon API
 
-`agyd` is a pure client that speaks a clean HTTP+JSON & W3C SSE protocol (`/api/v1/agy/...`) to any compatible Antigravity Desktop Hub:
+`agyd` is a self-contained Antigravity Desktop bridge engine (`agyd-bridge` plugin + `agyd serve` daemon) plus TUI/CLI client. External apps can connect to `agyd serve` over HTTP+JSON & W3C SSE (`/api/v1/agy/...`):
 
-- `GET /api/v1/agy/status` — Bridge & Desktop Sidecar health
-- `GET /api/v1/agy/conversations` — Conversation list, project folders, and model metadata
+- `GET /health` & `GET /api/v1/agy/status` — Daemon, Sidecar, and Hooks health
+- `GET /api/v1/agy/models` — Live available models from `agy models`
+- `GET /api/v1/agy/conversations` — Conversation list, project folders, and run state
 - `POST /api/v1/agy/conversations/new` — Start a new conversation in a workspace project
-- `GET /api/v1/agy/conversations/{id}` — Full transcript, TODO items, artifacts, and pending approvals
-- `GET /api/v1/agy/conversations/{id}/events` — Real-time W3C SSE stream (`state`, `delta`, `approval`) with optional `approval_intercept=0|1`
-- `POST /api/v1/agy/conversations/{id}/send` — Send, queue, or inject a prompt into a running turn
-- `POST /api/v1/agy/conversations/{id}/approvals/{apr_id}` — Allow, always-allow tool, or deny a pending `PreToolUse` approval
+- `GET /api/v1/agy/conversations/{id}` — Full paginated `transcript.jsonl` history, TODO steps, artifacts, live `ask_question`, and pending approvals
+- `GET /api/v1/agy/conversations/{id}/events` — Real-time W3C SSE stream (`state`, `delta`) with optional `approval_intercept=0|1`
+- `POST /api/v1/agy/conversations/{id}/send` — Send, queue, or inject prompts (up to 2 MiB)
+- `POST /api/v1/agy/conversations/{id}/answer-question` — Resolve live `PreToolUse`-intercepted `ask_question` prompts or hand back to Desktop
+- `POST /api/v1/agy/approvals/{apr_id}/resolve` — Allow, always-allow tool, or deny a pending `PreToolUse` approval
 - `GET /api/v1/agy/conversations/{id}/diff` & `/artifact` — Workspace Git diffs and Markdown artifacts
 - `POST /api/v1/agy/projects` — Register a local directory as an Antigravity project
 
-Environment variables: `AGYD_HUB_URL`, `AGYD_API_TOKEN`, `AGYD_NODE_ID`, `AGYD_THEME`, `AGYD_LANG` (`en` default, `zh-TW`, `zh-CN`), `AGYD_APPROVAL_INTERCEPT`, `AGYD_CONFIG` (with backward-compatible `LARUM_HUB_URL` / `LARUM_API_TOKEN` fallbacks).
+Environment variables: `AGYD_URL` / `AGYD_HUB_URL`, `AGYD_API_TOKEN`, `AGYD_DAEMON_HOST`, `AGYD_DAEMON_PORT`, `AGYD_BRIDGE_PORT`, `AGYD_STATE_DIR`, `AGYD_LOG_FILE`, `AGYD_NODE_ID`, `AGYD_THEME`, `AGYD_LANG` (`en` default, `zh-TW`, `zh-CN`), `AGYD_APPROVAL_INTERCEPT`, `AGYD_CONFIG`.
 
 ---
 

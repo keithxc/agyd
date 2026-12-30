@@ -75,11 +75,11 @@ class AgydClient:
         hdrs = {
             "Accept": accept,
             "User-Agent": f"agyd/{__version__}",
-            "X-Larum-Demo": "0",
-            "X-Larum-Node-Id": self.config.node_id,
+            "X-Agyd-Node-Id": self.config.node_id,
         }
         if self.config.api_token:
-            hdrs["X-Larum-Token"] = self.config.api_token
+            hdrs["X-Agyd-Token"] = self.config.api_token
+            hdrs["Authorization"] = f"Bearer {self.config.api_token}"
         if content_type:
             hdrs["Content-Type"] = content_type
         return hdrs
