@@ -167,7 +167,7 @@ def _parse_transcript_cached(conv_id: str, *, brain_root: Path | None = None) ->
 
     full_lines: list[str] | None = None
 
-    def _get_full_content(line_idx: int, fallback: str) -> str:
+    def _get_full_obj(line_idx: int) -> dict[str, Any] | None:
         nonlocal full_lines
         if full_lines is None:
             try:
@@ -177,11 +177,18 @@ def _parse_transcript_cached(conv_id: str, *, brain_root: Path | None = None) ->
         if 0 <= line_idx < len(full_lines):
             try:
                 full_obj = json.loads(full_lines[line_idx])
-                c = full_obj.get("content")
-                if isinstance(c, str) and c:
-                    return c
+                if isinstance(full_obj, dict):
+                    return full_obj
             except Exception:
                 pass
+        return None
+
+    def _get_full_content(line_idx: int, fallback: str) -> str:
+        full_obj = _get_full_obj(line_idx)
+        if full_obj:
+            c = full_obj.get("content")
+            if isinstance(c, str) and c:
+                return c
         return fallback
 
     msgs: list[dict[str, Any]] = []
@@ -243,7 +250,12 @@ def _parse_transcript_cached(conv_id: str, *, brain_root: Path | None = None) ->
         pending_ts = ""
 
     for idx, line in enumerate(raw_lines):
-        if '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line:
+        if (
+            '"USER_INPUT"' not in line
+            and '"PLANNER_RESPONSE"' not in line
+            and '"GENERIC"' not in line
+            and '"ERROR_MESSAGE"' not in line
+        ):
             continue
         try:
             obj = json.loads(line)
@@ -268,18 +280,70 @@ def _parse_transcript_cached(conv_id: str, *, brain_root: Path | None = None) ->
                 continue
             if not first_user:
                 first_user = text
+            _mark_prior_questions_answered()
             pending_feedback_artifact = None
+            for m in reversed(msgs):
+                for art in m.get("artifacts") or []:
+                    if isinstance(art, dict) and art.get("request_feedback"):
+                        art["request_feedback"] = False
+            for art in all_artifacts_by_path.values():
+                if art.get("request_feedback"):
+                    art["request_feedback"] = False
             tlbl, dlbl = _format_ts_labels(created_at)
             msgs.append(
                 {
                     "role": "user",
                     "step_index": step_idx,
                     "text": text,
+                    "created_at": created_at,
                     "time_label": tlbl,
                     "date_label": dlbl,
                     "_from_transcript": True,
                 }
             )
+            continue
+
+        if etype == "GENERIC":
+            if active_question is not None and step_idx > int(active_question.get("step_index") or 0):
+                _mark_prior_questions_answered()
+            raw_content = str(obj.get("content") or "")
+            if "content" in trunc:
+                raw_content = _get_full_content(idx, raw_content)
+            if "REMOTE_ASK_QUESTION_ANSWERED:" in raw_content:
+                marker_tail = raw_content.split("and proceed immediately:\n", 1)
+                ans_text = (marker_tail[1] if len(marker_tail) == 2 else "").strip()
+                if ans_text:
+                    tlbl, dlbl = _format_ts_labels(created_at)
+                    msgs.append(
+                        {
+                            "role": "user",
+                            "step_index": step_idx,
+                            "text": ans_text,
+                            "created_at": created_at,
+                            "time_label": tlbl,
+                            "date_label": dlbl,
+                            "_from_transcript": True,
+                        }
+                    )
+            continue
+
+        if etype == "ERROR_MESSAGE":
+            err_text = str(obj.get("error") or obj.get("content") or "").strip()
+            if err_text:
+                tlbl, dlbl = _format_ts_labels(created_at)
+                msgs.append(
+                    {
+                        "role": "error",
+                        "step_index": step_idx,
+                        "text": err_text[:1000],
+                        "error_code": int(obj.get("error_code") or 0),
+                        "created_at": created_at,
+                        "time_label": tlbl,
+                        "date_label": dlbl,
+                        "_from_transcript": True,
+                    }
+                )
+                last_tool = ""
             continue
 
         if etype == "PLANNER_RESPONSE":
@@ -301,6 +365,13 @@ def _parse_transcript_cached(conv_id: str, *, brain_root: Path | None = None) ->
 
             tcalls = obj.get("tool_calls")
             if isinstance(tcalls, list) and tcalls:
+                if trunc and any(
+                    isinstance(tc, dict) and tc.get("name") in ("ask_question", "update_steps", "write_file", "edit_file")
+                    for tc in tcalls
+                ):
+                    full_obj = _get_full_obj(idx)
+                    if full_obj and isinstance(full_obj.get("tool_calls"), list):
+                        tcalls = full_obj["tool_calls"]
                 for tc in tcalls:
                     if not isinstance(tc, dict):
                         continue
@@ -327,7 +398,8 @@ def _parse_transcript_cached(conv_id: str, *, brain_root: Path | None = None) ->
             pending_step = step_idx
             pending_ts = created_at
 
-            if text or pending_ask_qs:
+            has_feedback_art = any(a.get("request_feedback") for a in pending_arts)
+            if text or pending_ask_qs or has_feedback_art:
                 tlbl, dlbl = _format_ts_labels(created_at)
                 ask_payload = (
                     {"step_index": step_idx, "questions": list(pending_ask_qs), "answered": False}
@@ -348,6 +420,7 @@ def _parse_transcript_cached(conv_id: str, *, brain_root: Path | None = None) ->
                         "tool_details": list(pending_tool_details[-24:]),
                         "artifacts": list(pending_arts),
                         "ask_questions": ask_payload,
+                        "created_at": created_at,
                         "time_label": tlbl,
                         "date_label": dlbl,
                         "_from_transcript": True,

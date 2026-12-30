@@ -144,9 +144,15 @@ class _PendingEntry:
 class ApprovalCoordinator:
     """In-memory blocking rendezvous between PreToolUse hooks and agyd TUI/API clients."""
 
-    def __init__(self, *, on_change: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        on_change: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._on_change = on_change
+        self._on_event = on_event
         self._pending: dict[str, _PendingEntry] = {}
         self._pending_questions: dict[str, _PendingEntry] = {}
         self._viewer_seen: dict[str, float] = {}
@@ -161,6 +167,14 @@ class ApprovalCoordinator:
         if cb is not None and conv_id:
             try:
                 cb(conv_id)
+            except Exception:
+                pass
+
+    def _emit_event(self, payload: dict[str, Any]) -> None:
+        cb = self._on_event
+        if cb is not None:
+            try:
+                cb(payload)
             except Exception:
                 pass
 
@@ -322,20 +336,25 @@ class ApprovalCoordinator:
                         attached = True
                         break
                 if not attached:
+                    step_idx = int(live_q.get("step_index") or 0) or (int(parsed.get("max_step") or 0) + 1)
                     msgs.append(
                         {
-                            "role": "tools",
-                            "step_index": int(live_q.get("step_index") or parsed.get("max_step") or 0),
+                            "role": "assistant",
+                            "text": "",
+                            "step_index": step_idx,
                             "tools": ["ask_question"],
                             "tool_count": 1,
                             "tool_details": [{"name": "ask_question", "summary": f"Awaiting {len(live_q.get('questions') or [])} answer(s)"}],
                             "thinking": "",
                             "artifacts": [],
                             "ask_questions": dict(live_q),
+                            "model": str(parsed.get("model") or ""),
+                            "created_at": str(live_q.get("created_at") or ""),
                             "time_label": "",
                             "date_label": "",
                         }
                     )
+                    parsed["max_step"] = max(int(parsed.get("max_step") or 0), step_idx)
             return live_q
 
         raw_q = parsed.get("active_question")
@@ -404,6 +423,17 @@ class ApprovalCoordinator:
                 prev.reason = "Superseded by newer ask_question"
                 prev.event.set()
             self._pending_questions[conv_id] = entry
+        q_title = str(questions[0].get("question") or "Waiting for answer")
+        self._emit_event(
+            {
+                "event": "question",
+                "conversation_id": conv_id,
+                "approval_id": approval_id,
+                "summary": f"AGY question ({len(questions)}): {q_title[:160]}",
+                "question_count": len(questions),
+                "created_at": record["created_at"],
+            }
+        )
         self._notify(conv_id)
         resolved = entry.event.wait(timeout=bounded_timeout)
         with self._lock:
@@ -459,6 +489,16 @@ class ApprovalCoordinator:
         entry = _PendingEntry(record, time.monotonic() + bounded_timeout)
         with self._lock:
             self._pending[approval_id] = entry
+        self._emit_event(
+            {
+                "event": "approval",
+                "conversation_id": conv_id,
+                "approval_id": approval_id,
+                "tool_name": tool_name,
+                "summary": preview["summary"],
+                "created_at": record["created_at"],
+            }
+        )
         self._notify(conv_id)
         resolved = entry.event.wait(timeout=bounded_timeout)
         with self._lock:

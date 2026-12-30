@@ -1257,6 +1257,54 @@ def test_standalone_daemon_bridge_setup_hooks_and_large_send(tmp_path: Path) -> 
         assert "REMOTE_ASK_QUESTION_ANSWERED" in str(hook_result.get("reason") or "")
         assert "Standalone" in str(hook_result.get("reason") or "")
 
+        # 7) image_paths passthrough on /send & global lifecycle SSE stream (/api/v1/agy/events)
+        img_req = urllib.request.Request(
+            f"http://127.0.0.1:{daemon_port}/api/v1/agy/conversations/{cid}/send",
+            data=json.dumps({"prompt": "Check screenshot", "image_paths": ["/tmp/shot.png"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Agyd-Token": "agyd-secret-tok"},
+            method="POST",
+        )
+        with urllib.request.urlopen(img_req, timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+        assert sidecar_sent[-1].get("imagePaths") == ["/tmp/shot.png"]
+
+        stop_req = urllib.request.Request(
+            f"http://127.0.0.1:{daemon_port}/api/v1/agy/hook",
+            data=json.dumps({"event": "Stop", "conversation_id": cid, "last_reply_excerpt": "All done!"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Agyd-Bridge-Secret": secret},
+            method="POST",
+        )
+        with urllib.request.urlopen(stop_req, timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+
+        ev_req = urllib.request.Request(
+            f"http://127.0.0.1:{daemon_port}/api/v1/agy/events?since=0",
+            headers={"X-Agyd-Token": "agyd-secret-tok"},
+            method="GET",
+        )
+        got_lifecycle: list[dict[str, Any]] = []
+        with urllib.request.urlopen(ev_req, timeout=5) as resp:
+            for _ in range(12):
+                ln = resp.readline().decode("utf-8", "replace").strip()
+                if ln.startswith("data:"):
+                    got_lifecycle.append(json.loads(ln[5:].strip()))
+                    if any(e.get("hook_event") == "Stop" for e in got_lifecycle):
+                        break
+        assert any(e.get("event") == "question" for e in got_lifecycle)
+        assert any(e.get("event") == "hook" and e.get("hook_event") == "Stop" and e.get("last_reply_excerpt") == "All done!" for e in got_lifecycle)
+
+        # 8) Transcript parses GENERIC REMOTE_ASK_QUESTION_ANSWERED and ERROR_MESSAGE cleanly
+        extra_rows = [
+            {"step_index": 2, "type": "GENERIC", "created_at": "2026-12-30T03:01:00Z", "content": hook_result["reason"]},
+            {"step_index": 3, "type": "ERROR_MESSAGE", "created_at": "2026-12-30T03:01:10Z", "error": "upstream timeout", "error_code": 504},
+        ]
+        with (logs_dir / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+            for r in extra_rows:
+                fh.write(json.dumps(r) + "\n")
+        d3 = client.get_detail(cid, limit=40)
+        assert any(m["role"] == "user" and "Standalone" in m["text"] for m in d3["messages"])
+        assert any(m["role"] == "error" and m.get("error_code") == 504 for m in d3["messages"])
+
         assert uninstall_bridge_plugin(plugins_root=plugins_root) is True
     finally:
         daemon_srv.shutdown()

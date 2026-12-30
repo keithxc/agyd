@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -256,13 +257,31 @@ class AgydDaemonService:
         self._conv_meta: dict[str, dict[str, Any]] = {}
         self._sse_cond = threading.Condition()
         self._sse_version = 0
-        self.approvals = ApprovalCoordinator(on_change=self._bump_sse)
+        self._lifecycle_events: deque[dict[str, Any]] = deque(maxlen=128)
+        self._lifecycle_seq = 0
+        self.approvals = ApprovalCoordinator(on_change=self._bump_sse, on_event=self._push_lifecycle_event)
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _bump_sse(self, _conv_id: str = "") -> None:
         with self._sse_cond:
             self._sse_version += 1
             self._sse_cond.notify_all()
+
+    def _push_lifecycle_event(self, payload: dict[str, Any]) -> None:
+        with self._sse_cond:
+            self._lifecycle_seq += 1
+            rec = {"seq": self._lifecycle_seq, **payload}
+            self._lifecycle_events.append(rec)
+            self._sse_version += 1
+            self._sse_cond.notify_all()
+
+    def get_lifecycle_events_since(self, since_seq: int) -> list[dict[str, Any]]:
+        with self._sse_cond:
+            return [dict(e) for e in self._lifecycle_events if int(e.get("seq") or 0) > since_seq]
+
+    def current_lifecycle_seq(self) -> int:
+        with self._sse_cond:
+            return self._lifecycle_seq
 
     def wait_sse_tick(self, last_version: int, timeout: float = 1.0) -> int:
         with self._sse_cond:
@@ -572,19 +591,30 @@ class AgydDaemonService:
         ws = str((det or {}).get("workspace_path") or "")
         return get_workspace_git_diff(ws, scope=scope)
 
-    def send_message(self, conv_id: str, prompt: str, *, quote_text: str = "", model: str = "") -> dict[str, Any]:
+    def send_message(
+        self,
+        conv_id: str,
+        prompt: str,
+        *,
+        quote_text: str = "",
+        model: str = "",
+        image_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
         cid = (conv_id or "").strip()
         if not _CONV_ID_RE.match(cid):
             raise ValueError("Invalid conversation ID")
         composed = f"> {quote_text.strip()}\n\n{prompt.strip()}".strip() if quote_text.strip() else prompt.strip()
-        if not composed:
+        clean_images = [str(p).strip() for p in (image_paths or []) if str(p).strip()]
+        if not composed and not clean_images:
             raise ValueError("Prompt must not be empty")
-        if self.approvals.get_pending_question(cid):
+        if not clean_images and self.approvals.get_pending_question(cid):
             return self.answer_question(cid, answer=composed)
 
         body: dict[str, Any] = {"conversationId": cid, "prompt": composed}
         if model.strip():
             body["model"] = model.strip()
+        if clean_images:
+            body["imagePaths"] = clean_images
         res = self._sidecar_request("POST", "/conversations/send", body, timeout=25.0)
         if not res.get("ok"):
             if res.get("unreachable"):
@@ -625,11 +655,22 @@ class AgydDaemonService:
             "desktop_question_blocking": True,
         }
 
-    def create_conversation(self, prompt: str, *, title: str = "", project_id: str = "", model: str = "") -> dict[str, Any]:
+    def create_conversation(
+        self,
+        prompt: str,
+        *,
+        title: str = "",
+        project_id: str = "",
+        model: str = "",
+        image_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
         text = (prompt or "").strip()
-        if not text:
+        clean_images = [str(p).strip() for p in (image_paths or []) if str(p).strip()]
+        if not text and not clean_images:
             raise ValueError("Prompt must not be empty")
-        body = {"prompt": text, "title": title.strip(), "projectId": project_id.strip(), "model": model.strip()}
+        body: dict[str, Any] = {"prompt": text, "title": title.strip(), "projectId": project_id.strip(), "model": model.strip()}
+        if clean_images:
+            body["imagePaths"] = clean_images
         res = self._sidecar_request("POST", "/conversations/create", body, timeout=25.0)
         if not res.get("ok"):
             if res.get("unreachable"):
@@ -689,17 +730,34 @@ class AgydDaemonService:
         ws_path = str(ws_list[0]) if isinstance(ws_list, list) and ws_list else ""
         run_state = "RUN_STATE_IDLE" if (event == "Stop" and not is_subagent) else "RUN_STATE_RUNNING"
         tool_name = str(payload.get("tool_name") or "") if run_state == "RUN_STATE_RUNNING" else ""
+        excerpt = str(payload.get("last_reply_excerpt") or "").strip()[:420]
+        last_input = clean_user_request(str(payload.get("last_user_input") or ""))[:400]
+        now = _now_iso()
         self._upsert_meta(
             target_id,
             workspace_path=ws_path,
             model_name=str(payload.get("model_name") or ""),
             run_state=run_state,
-            last_user_input=clean_user_request(str(payload.get("last_user_input") or ""))[:400],
+            last_user_input=last_input,
             last_tool=tool_name[:60],
-            last_reply_excerpt=str(payload.get("last_reply_excerpt") or "").strip()[:420],
-            updated_at=_now_iso(),
+            last_reply_excerpt=excerpt,
+            updated_at=now,
         )
-        self._bump_sse(target_id)
+        self._push_lifecycle_event(
+            {
+                "event": "hook",
+                "hook_event": event,
+                "conversation_id": target_id,
+                "is_subagent": is_subagent,
+                "run_state": run_state,
+                "tool_name": tool_name[:60],
+                "last_reply_excerpt": excerpt,
+                "last_user_input": last_input,
+                "workspace_path": ws_path,
+                "model_name": str(payload.get("model_name") or ""),
+                "created_at": now,
+            }
+        )
         return {"ok": True, "conversation_id": target_id, "run_state": run_state}
 
     def handle_pre_tool_use(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -777,6 +835,35 @@ def create_daemon_server(
                 return False
             return True
 
+        def _stream_lifecycle_sse(self, since_seq: int) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            cursor = since_seq if since_seq >= 0 else service.current_lifecycle_seq()
+            last_ver = -1
+            last_ping = time.monotonic()
+            try:
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                while True:
+                    events = service.get_lifecycle_events_since(cursor)
+                    for evt in events:
+                        cursor = max(cursor, int(evt.get("seq") or cursor))
+                        frame = f"event: lifecycle\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8")
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                    now = time.monotonic()
+                    if now - last_ping >= 15.0:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        last_ping = now
+                    last_ver = service.wait_sse_tick(last_ver, timeout=1.0)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
         def _stream_sse(self, conv_id: str, after_step: int, approval_intercept: bool) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -788,6 +875,7 @@ def create_daemon_server(
             if approval_intercept:
                 service.approvals.register_approval_viewer(conv_id)
             cur_step = max(0, after_step)
+            initialized = after_step > 0
             last_state_sig = ""
             last_ver = -1
             last_ping = time.monotonic()
@@ -802,13 +890,17 @@ def create_daemon_server(
                     det = service.get_detail(
                         conv_id,
                         limit=30,
-                        after_step=cur_step if cur_step > 0 else 0,
+                        after_step=cur_step if initialized else 0,
                         approval_intercept=approval_intercept,
                     )
                     if det is not None:
                         state_obj = {
                             "is_running": det["is_running"],
                             "active_tool": det["active_tool"],
+                            "time_label": det.get("time_label", ""),
+                            "workspace_label": det.get("workspace_label", ""),
+                            "model": det.get("model", ""),
+                            "can_send": bool((det.get("bridge") or {}).get("can_send")),
                             "steps": det["steps"],
                             "artifacts": det["artifacts"],
                             "pending_approvals": det["pending_approvals"],
@@ -822,11 +914,12 @@ def create_daemon_server(
                             _write_sse("state", state_obj)
                         new_msgs = det.get("messages") or []
                         new_max = int(det.get("max_step") or cur_step)
-                        if cur_step > 0 and new_msgs:
+                        if initialized and new_msgs and new_max > cur_step:
                             _write_sse("delta", {"messages": new_msgs, "max_step": new_max})
                             cur_step = max(cur_step, new_max)
-                        elif cur_step == 0 and new_max > 0:
-                            cur_step = new_max
+                        elif not initialized:
+                            cur_step = max(cur_step, new_max)
+                            initialized = True
                     now = time.monotonic()
                     if now - last_ping >= 15.0:
                         self.wfile.write(b": ping\n\n")
@@ -854,6 +947,14 @@ def create_daemon_server(
 
             if path == "/api/v1/agy/status":
                 self._send_json(200, service.bridge_status())
+                return
+            if path == "/api/v1/agy/events":
+                since_raw = (qs.get("since") or ["-1"])[0]
+                try:
+                    since_seq = int(since_raw)
+                except ValueError:
+                    since_seq = -1
+                self._stream_lifecycle_sse(since_seq)
                 return
             if path == "/api/v1/agy/models":
                 self._send_json(200, {"models": fetch_live_models()})
@@ -955,11 +1056,13 @@ def create_daemon_server(
                     return
 
                 if path == "/api/v1/agy/conversations/new":
+                    raw_imgs = body.get("image_paths") or body.get("imagePaths")
                     res = service.create_conversation(
                         str(body.get("prompt") or ""),
                         title=str(body.get("title") or ""),
                         project_id=str(body.get("project_id") or ""),
                         model=str(body.get("model") or ""),
+                        image_paths=raw_imgs if isinstance(raw_imgs, list) else None,
                     )
                     self._send_json(200, res)
                     return
@@ -967,11 +1070,13 @@ def create_daemon_server(
                 m_send = re.match(r"^/api/v1/agy/conversations/([^/]+)/send$", path)
                 if m_send:
                     cid = urllib.parse.unquote(m_send.group(1))
+                    raw_imgs = body.get("image_paths") or body.get("imagePaths")
                     res = service.send_message(
                         cid,
                         str(body.get("prompt") or ""),
                         quote_text=str(body.get("quote_text") or ""),
                         model=str(body.get("model") or ""),
+                        image_paths=raw_imgs if isinstance(raw_imgs, list) else None,
                     )
                     self._send_json(200, res)
                     return
