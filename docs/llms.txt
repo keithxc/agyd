@@ -1,0 +1,13 @@
+# agyd
+
+> Zero-dependency Python stdlib Neovim-styled terminal TUI & CLI controller for Antigravity Desktop over SSH.
+
+## Key Facts
+- Zero External Dependencies: Runs directly on Python standard library (`curses` + stdlib HTTP/SSE), ideal for SSH sessions, tmux, headless servers, and minimal dev environments.
+- Core Features: SGR 1006 wide-terminal mouse scrolling and clicks, 6 Neovim color palettes, Desktop folder project switching, multi-line prompt queue, rich Markdown rendering, expandable TODO & reasoning blocks, SSH inline images, and OSC 52 clipboard copy.
+- Standalone Daemon: `agyd serve` exposes a lightweight lifecycle SSE stream for terminal and remote clients.
+
+## Canonical URLs
+- Homepage: https://keithxc.github.io/agyd/
+- Releases: https://github.com/keithxc/agyd/releases/latest
+- Source Repository: https://github.com/keithxc/agyd
